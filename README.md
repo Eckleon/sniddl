@@ -15,12 +15,25 @@ A friendly Twitch chat app for Windows. Watch any channel's chat, with tabs, emo
 - **Emotes** from Twitch, 7TV, BTTV and FFZ (hover for a bigger view)
 - **Click any name** to see that person's recent messages, highlight them or hide them
 - **Highlight words**, hide bots, dark/light theme, adjustable text size
+- **Sound alerts** for every message, highlights or mentions. In busy chats sounds thin out and get quieter on their own (or pick Fewer / Much fewer), and you can right-click a tab to mute one channel
 - **Pin on top** to keep chat over a game or stream
 - **Updates itself.** The installed app tells you when a new version is out and updates with one click.
 
 Sniddl is read-only for now: you can watch chat but not send messages yet.
 
-## Development
+## Native version (Rust)
+
+`native/` is Sniddl rewritten in Rust (egui) so it stays light while you game: one small exe, a fraction of the memory of the Electron app, and it only redraws when chat changes. It keeps the same features and carries over your settings from the Electron version the first time it runs.
+
+It also has a **game overlay** for people with one screen: click 🎮 (or press **Ctrl+Shift+O** anywhere) and chat becomes a small, see-through window on top of your game. Hover it to switch channels, change the background, move it (drag the logo) or resize it (bottom-right corner). Click 🔒 or press Ctrl+Shift+O to lock it so your clicks go through to the game; press Ctrl+Shift+O again to unlock. Games need to run in Borderless or Windowed fullscreen: in exclusive Fullscreen, Windows doesn't show other windows on top.
+
+```powershell
+.\tools\build-native.ps1
+```
+
+This writes `dist-native\Sniddl-<version>-win64.exe`. It needs Rust (`rustup`, GNU toolchain) and Node (to add the icon). The version comes from `native/Cargo.toml`.
+
+## Development (Electron version)
 
 ```powershell
 npm install

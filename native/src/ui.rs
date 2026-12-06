@@ -1,0 +1,1775 @@
+//! The window: header with tabs, chat view, user cards, settings drawer, welcome screen.
+//! egui only redraws when something changes (new chat, mouse, an animated emote on screen),
+//! so a quiet Sniddl uses almost no CPU.
+use crate::irc::IrcCmd;
+use crate::model::{self, Busy, ChatCfg, Conn, Line, LineKind, Seg, Shared, SoundWhen};
+use crate::net::{self, Images, Job};
+use crate::settings::{self, Settings};
+use crate::update::{self, State as Upd};
+use crate::{platform, sound, util};
+use egui::{
+    pos2, vec2, Align, Align2, Area, Button, CentralPanel, Color32, Context, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id, Key,
+    Label, Layout, Margin, Order, Pos2, Rect, Response, RichText, ScrollArea, Sense, Shadow, Slider, Stroke, StrokeKind, TextEdit, TextStyle,
+    TextureHandle, TextureOptions, Theme, TopBottomPanel, Ui, UiBuilder, Visuals,
+};
+use egui::{ResizeDirection, ViewportCommand, WindowLevel};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Smallest the game overlay can be.
+pub const OVERLAY_MIN: [f32; 2] = [220.0, 160.0];
+const OVERLAY_DEFAULT: [f32; 2] = [340.0, 420.0];
+
+#[derive(Clone, Copy)]
+struct Pal {
+    light: bool,
+    bg: Color32,
+    panel: Color32,
+    panel2: Color32,
+    border: Color32,
+    text: Color32,
+    muted: Color32,
+    accent: Color32,
+    accent_weak: Color32,
+    hl: Color32,
+    hl_border: Color32,
+    mention: Color32,
+    mention_border: Color32,
+    notice: Color32,
+}
+
+fn rgb(h: u32) -> Color32 {
+    Color32::from_rgb((h >> 16) as u8, (h >> 8) as u8, h as u8)
+}
+fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(r, g, b, (a * 255.0).round() as u8)
+}
+
+impl Pal {
+    fn dark() -> Self {
+        Self {
+            light: false,
+            bg: rgb(0x0f1115),
+            panel: rgb(0x171a21),
+            panel2: rgb(0x1f232c),
+            border: rgb(0x2a2f3a),
+            text: rgb(0xe7e9ee),
+            muted: rgb(0x8b93a3),
+            accent: rgb(0x8b5cf6),
+            accent_weak: rgba(139, 92, 246, 0.16),
+            hl: rgba(250, 204, 21, 0.10),
+            hl_border: rgb(0xfacc15),
+            mention: rgba(239, 68, 68, 0.13),
+            mention_border: rgb(0xef4444),
+            notice: rgba(139, 92, 246, 0.10),
+        }
+    }
+    fn light() -> Self {
+        Self {
+            light: true,
+            bg: rgb(0xf5f6fa),
+            panel: rgb(0xffffff),
+            panel2: rgb(0xeef0f5),
+            border: rgb(0xe1e4eb),
+            text: rgb(0x1b1e25),
+            muted: rgb(0x677083),
+            accent: rgb(0x7c3aed),
+            accent_weak: rgba(124, 58, 237, 0.10),
+            hl: rgba(250, 204, 21, 0.22),
+            hl_border: rgb(0xfacc15),
+            mention: rgba(239, 68, 68, 0.10),
+            mention_border: rgb(0xef4444),
+            notice: rgba(124, 58, 237, 0.07),
+        }
+    }
+}
+
+enum Action {
+    Select(String),
+    Close(String),
+    Open(String),
+    ToggleHl(String),
+    ToggleHide(String),
+    Overlay(bool),
+    Lock(bool),
+    ToggleChannelSound(String),
+}
+
+struct Card {
+    channel: String,
+    login: String,
+    pos: Pos2,
+    frame: u64,
+}
+
+pub struct App {
+    shared: Arc<Mutex<Shared>>,
+    images: Arc<Mutex<Images>>,
+    irc: Sender<IrcCmd>,
+    settings: Settings,
+    saved: Settings,
+    last_save: Instant,
+    logo: TextureHandle,
+    pal: Pal,
+    style_key: Option<(bool, i32)>,
+    started: Instant,
+    frame_no: u64,
+    next_anim: Option<u32>,
+    last_prune: Instant,
+    title: String,
+    actions: Vec<Action>,
+    cfg_dirty: bool,
+    need_rehl: bool,
+    need_hidden: bool,
+    // panels and inputs
+    drawer: bool,
+    add_open: bool,
+    add_text: String,
+    add_err: bool,
+    focus_add: bool,
+    welcome_text: String,
+    welcome_err: String,
+    search_open: bool,
+    search: String,
+    focus_search: bool,
+    search_counts: (usize, usize),
+    card: Option<Card>,
+    username_input: String,
+    hl_input: String,
+    hide_input: String,
+    upd: update::Shared,
+    upd_dismissed: Option<String>,
+    upd_hide_ready: bool,
+    // game overlay
+    ctx: Context,
+    locked: bool, // clicks pass through to the game
+    lock_hint_until: Option<Instant>,
+    mode_changed: Instant,
+    hotkey_hit: Arc<AtomicBool>,
+    hotkey_ok: bool,
+    was_focused: bool,
+    live: Option<(String, u32, u32, u32)>, // active channel: name, people chatting, messages a minute, busyness
+}
+
+const BOLD: &str = "bold";
+fn bold() -> FontFamily {
+    FontFamily::Name(BOLD.into())
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        platform::install_fonts(&ctx);
+        platform::listen_for_show(ctx.clone());
+
+        let (jobs, jobs_rx) = mpsc::channel();
+        let shared = Arc::new(Mutex::new(Shared::new(jobs.clone())));
+        let images = Arc::new(Mutex::new(Images::new(jobs.clone())));
+        net::spawn_workers(4, jobs_rx, shared.clone(), images.clone(), ctx.clone());
+        let _ = jobs.send(Job::GlobalEmotes);
+        let irc = crate::irc::spawn(shared.clone(), ctx.clone());
+
+        let (px, w, h) = crate::logo_rgba();
+        let logo = ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px), TextureOptions::LINEAR);
+
+        let upd: update::Shared = Arc::new(Mutex::new(Upd::Idle));
+        update::start_background_checks(upd.clone(), ctx.clone());
+        let hotkey_hit = Arc::new(AtomicBool::new(false));
+        let hotkey_ok = platform::listen_for_hotkey(ctx.clone(), hotkey_hit.clone());
+
+        let mut app = Self {
+            shared: shared.clone(),
+            images,
+            irc,
+            saved: settings.clone(),
+            username_input: settings.username.clone(),
+            settings,
+            last_save: Instant::now(),
+            logo,
+            pal: Pal::dark(),
+            style_key: None,
+            started: Instant::now(),
+            frame_no: 0,
+            next_anim: None,
+            last_prune: Instant::now(),
+            title: String::new(),
+            actions: Vec::new(),
+            cfg_dirty: true,
+            need_rehl: false,
+            need_hidden: false,
+            drawer: false,
+            add_open: false,
+            add_text: String::new(),
+            add_err: false,
+            focus_add: false,
+            welcome_text: String::new(),
+            welcome_err: String::new(),
+            search_open: false,
+            search: String::new(),
+            focus_search: false,
+            search_counts: (0, 0),
+            card: None,
+            hl_input: String::new(),
+            hide_input: String::new(),
+            upd,
+            upd_dismissed: None,
+            upd_hide_ready: false,
+            ctx: ctx.clone(),
+            locked: false,
+            lock_hint_until: None,
+            mode_changed: Instant::now(),
+            hotkey_hit,
+            hotkey_ok,
+            was_focused: false,
+            live: None,
+        };
+        let mut sh = shared.lock().unwrap();
+        app.sync_cfg(&mut sh);
+        for name in app.settings.open.clone() {
+            app.open_channel(&mut sh, &name, false);
+        }
+        drop(sh);
+        app
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    fn note_anim(&mut self, wait: Option<u32>) {
+        if let Some(w) = wait {
+            self.next_anim = Some(self.next_anim.map_or(w, |n| n.min(w)));
+        }
+    }
+
+    // ---------- settings <-> model ----------
+
+    fn sync_cfg(&mut self, sh: &mut Shared) {
+        let s = &self.settings;
+        sh.cfg = ChatCfg {
+            username: s.username.to_lowercase(),
+            highlights: s.highlights.iter().map(|w| w.to_lowercase()).filter(|w| !w.is_empty()).collect(),
+            highlight_users: s.highlight_users.clone(),
+            hidden_users: s.hidden_users.clone(),
+            sound_when: match s.sound_when.as_str() {
+                "off" => SoundWhen::Off,
+                "highlights" => SoundWhen::Highlights,
+                "all" => SoundWhen::All,
+                _ => SoundWhen::Mentions,
+            },
+            sound: s.sound.clone(),
+            volume: s.volume,
+            muted: s.sound_muted,
+            busy: match s.sound_busy.as_str() {
+                "every" => Busy::Every,
+                "fewer" => Busy::Fewer,
+                "much-fewer" => Busy::MuchFewer,
+                _ => Busy::Auto,
+            },
+            softer: s.sound_softer,
+            muted_channels: s.muted_channels.clone(),
+        };
+        if std::mem::take(&mut self.need_rehl) {
+            sh.rehighlight();
+        }
+        if std::mem::take(&mut self.need_hidden) {
+            sh.apply_hidden();
+        }
+        self.cfg_dirty = false;
+    }
+
+    fn open_channel(&mut self, sh: &mut Shared, input: &str, focus: bool) -> bool {
+        let Some(name) = util::normalize(input) else { return false };
+        if sh.open(&name) {
+            let _ = self.irc.send(IrcCmd::Join(name.clone()));
+        }
+        self.settings.recent.retain(|r| *r != name);
+        self.settings.recent.insert(0, name.clone());
+        self.settings.recent.truncate(8);
+        if focus || sh.active.is_none() {
+            sh.select(&name);
+        }
+        self.settings.open = sh.channels.iter().map(|c| c.name.clone()).collect();
+        true
+    }
+
+    fn apply(&mut self, a: Action, sh: &mut Shared) {
+        match a {
+            Action::Select(n) => sh.select(&n),
+            Action::Close(n) => {
+                let _ = self.irc.send(IrcCmd::Part(n.clone()));
+                if let Some(next) = sh.close(&n) {
+                    sh.select(&next);
+                }
+                self.settings.open = sh.channels.iter().map(|c| c.name.clone()).collect();
+                if self.card.as_ref().map_or(false, |c| c.channel == n) {
+                    self.card = None;
+                }
+            }
+            Action::Open(input) => {
+                self.open_channel(sh, &input, true);
+            }
+            Action::ToggleHl(login) => {
+                toggle(&mut self.settings.highlight_users, &login);
+                self.cfg_dirty = true;
+                self.need_rehl = true;
+            }
+            Action::ToggleHide(login) => {
+                toggle(&mut self.settings.hidden_users, &login);
+                self.cfg_dirty = true;
+                self.need_hidden = true;
+                self.card = None;
+            }
+            Action::Overlay(on) => self.set_overlay(sh, on),
+            Action::ToggleChannelSound(name) => {
+                toggle(&mut self.settings.muted_channels, &name);
+                self.cfg_dirty = true;
+            }
+            Action::Lock(on) => self.set_locked(sh, on),
+        }
+    }
+
+    // ---------- game overlay ----------
+
+    /// Switches between the normal window and the small see-through overlay.
+    fn set_overlay(&mut self, sh: &mut Shared, on: bool) {
+        if self.settings.overlay == on {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        self.settings.overlay = on;
+        self.mode_changed = Instant::now();
+        self.set_locked(sh, false);
+        self.drawer = false;
+        self.card = None;
+        self.add_open = false;
+        self.search_open = false;
+        self.search.clear();
+        if on {
+            let cur = ctx.input(|i| i.viewport().outer_rect);
+            let [x, y, w, h] = self.settings.overlay_window.unwrap_or_else(|| {
+                // first time: same top-right corner as the normal window
+                let r = cur.unwrap_or(Rect::from_min_size(pos2(80.0, 80.0), vec2(460.0, 760.0)));
+                [r.right() - OVERLAY_DEFAULT[0] - 16.0, r.top() + 40.0, OVERLAY_DEFAULT[0], OVERLAY_DEFAULT[1]]
+            });
+            ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(OVERLAY_MIN.into()));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(w.max(OVERLAY_MIN[0]), h.max(OVERLAY_MIN[1]))));
+            if platform::point_on_screen(x, y) {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(x, y)));
+            }
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if self.settings.pinned { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal }));
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(340.0, 400.0)));
+            let [x, y, w, h] = self.settings.window.unwrap_or([80.0, 80.0, 460.0, 760.0]);
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(w.max(340.0), h.max(400.0))));
+            if platform::point_on_screen(x, y) {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(x, y)));
+            }
+        }
+        jump_to_live(sh);
+        ctx.request_repaint();
+    }
+
+    /// Locked: the overlay can't be clicked; mouse clicks go to the game underneath.
+    fn set_locked(&mut self, sh: &mut Shared, on: bool) {
+        let on = on && self.settings.overlay;
+        if on == self.locked {
+            return;
+        }
+        self.locked = on;
+        self.ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(on));
+        self.lock_hint_until = Some(Instant::now() + Duration::from_secs(if on { 4 } else { 2 }));
+        if on {
+            self.card = None;
+            jump_to_live(sh);
+        }
+        self.ctx.request_repaint();
+    }
+
+    /// The bar along the top of the overlay (only while the mouse is over it), the resize grip,
+    /// and the "locked" note.
+    fn overlay_controls(&mut self, ctx: &Context, sh: &Shared) {
+        let p = Pal::dark();
+        let screen = ctx.screen_rect();
+        let hovered = !self.locked && ctx.input(|i| i.pointer.has_pointer());
+        let fresh = self.mode_changed.elapsed() < Duration::from_secs(3);
+        if fresh {
+            ctx.request_repaint_after(Duration::from_millis(3100).saturating_sub(self.mode_changed.elapsed()));
+        }
+        if !self.locked && (hovered || fresh) {
+            let tabs: Vec<(String, u32, bool)> = sh.channels.iter().map(|c| (c.name.clone(), c.unread, c.mention)).collect();
+            let active = sh.active.clone();
+            Area::new(Id::new("ov-bar")).order(Order::Foreground).fixed_pos(screen.min + vec2(4.0, 4.0)).show(ctx, |ui| {
+                Frame::new().fill(p.panel.gamma_multiply(0.94)).corner_radius(9).inner_margin(Margin::symmetric(6, 4)).show(ui, |ui| {
+                    ui.set_width(screen.width() - 8.0 - 12.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        // the logo is the handle for moving the overlay
+                        let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click_and_drag());
+                        ui.painter().image(self.logo.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                        if resp.drag_started() {
+                            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                        }
+                        resp.on_hover_cursor(CursorIcon::Grab).on_hover_text("Drag to move");
+                        let right_w = 3.0 * 30.0 + 64.0 + 4.0 * 4.0;
+                        let tabs_w = (ui.available_width() - right_w).max(20.0);
+                        ui.allocate_ui_with_layout(vec2(tabs_w, 24.0), Layout::left_to_right(Align::Center), |ui| {
+                            ScrollArea::horizontal()
+                                .id_salt("ov-tabs")
+                                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        for (name, unread, mention) in &tabs {
+                                            let on = active.as_deref() == Some(name.as_str());
+                                            let label = if *unread > 0 && !on { format!("{name} · {}", unread.min(&99)) } else { name.clone() };
+                                            let col = if *mention && !on { p.mention_border } else { p.text };
+                                            let b = Button::new(RichText::new(label).size(12.5).color(col)).selected(on).min_size(vec2(0.0, 22.0));
+                                            if ui.add(b).clicked() {
+                                                self.actions.push(Action::Select(name.clone()));
+                                            }
+                                        }
+                                    });
+                                });
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if icon_btn(ui, &p, "🗗", false, "Back to the normal window").clicked() {
+                                self.actions.push(Action::Overlay(false));
+                            }
+                            let tip = if self.hotkey_ok {
+                                "Lock: clicks go through to your game.\nPress Ctrl+Shift+O to unlock."
+                            } else {
+                                "Lock: clicks go through to your game.\nCtrl+Shift+O is taken by another app, so to unlock, switch to Sniddl with Alt+Tab or the taskbar."
+                            };
+                            if icon_btn(ui, &p, "🔒", false, tip).clicked() {
+                                self.actions.push(Action::Lock(true));
+                            }
+                            ui.spacing_mut().slider_width = 64.0;
+                            ui.visuals_mut().widgets.inactive.bg_fill = p.muted.gamma_multiply(0.45);
+                            let mut v = (self.settings.overlay_opacity * 100.0).round();
+                            if ui.add(Slider::new(&mut v, 0.0..=100.0).show_value(false).trailing_fill(true)).on_hover_text("Background: see-through ↔ solid").changed() {
+                                self.settings.overlay_opacity = v / 100.0;
+                            }
+                        });
+                    });
+                });
+            });
+            // resize grip, bottom-right corner
+            Area::new(Id::new("ov-grip")).order(Order::Foreground).fixed_pos(screen.max - vec2(18.0, 18.0)).show(ctx, |ui| {
+                let (r, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::drag());
+                let c = if resp.hovered() { Color32::WHITE } else { p.text };
+                ui.painter().rect_filled(r, 5.0, Color32::from_black_alpha(150));
+                for k in 0..3 {
+                    let o = 4.0 + k as f32 * 4.0;
+                    ui.painter().line_segment([pos2(r.right() - 3.0, r.bottom() - o), pos2(r.right() - o, r.bottom() - 3.0)], Stroke::new(1.5f32, c));
+                }
+                if resp.drag_started() {
+                    ctx.send_viewport_cmd(ViewportCommand::BeginResize(ResizeDirection::SouthEast));
+                }
+                resp.on_hover_cursor(CursorIcon::ResizeNwSe);
+            });
+        }
+        if let Some(until) = self.lock_hint_until {
+            let now = Instant::now();
+            if now >= until {
+                self.lock_hint_until = None;
+            } else {
+                ctx.request_repaint_after(until - now);
+                let text = match (self.locked, self.hotkey_ok) {
+                    (true, true) => "🔒 Locked · Ctrl+Shift+O to unlock",
+                    (true, false) => "🔒 Locked · Alt+Tab to Sniddl to unlock",
+                    (false, _) => "🔓 Unlocked",
+                };
+                Area::new(Id::new("ov-hint")).order(Order::Tooltip).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -10.0)).interactable(false).show(ctx, |ui| {
+                    Frame::new().fill(Color32::from_black_alpha(200)).corner_radius(12).inner_margin(Margin::symmetric(10, 4)).show(ui, |ui| {
+                        ui.label(RichText::new(text).size(12.5).color(Color32::WHITE));
+                    });
+                });
+            }
+        }
+    }
+
+    // ---------- look ----------
+
+    fn apply_style(&mut self, ctx: &Context) {
+        let light = match self.settings.theme.as_str() {
+            "light" => true,
+            "system" => ctx.system_theme() == Some(Theme::Light),
+            _ => false,
+        } && !self.settings.overlay; // the overlay is always dark: easier to read over a game
+        let key = (light, (self.settings.font_size * 10.0).round() as i32);
+        if self.style_key == Some(key) {
+            return;
+        }
+        self.style_key = Some(key);
+        self.pal = if light { Pal::light() } else { Pal::dark() };
+        let p = self.pal;
+        let theme = if light { Theme::Light } else { Theme::Dark };
+        let mut v = if light { Visuals::light() } else { Visuals::dark() };
+        v.panel_fill = p.bg;
+        v.window_fill = p.panel;
+        v.extreme_bg_color = p.panel2;
+        v.faint_bg_color = p.panel2;
+        v.window_stroke = Stroke::new(1.0f32, p.border);
+        v.override_text_color = Some(p.text);
+        v.hyperlink_color = p.accent;
+        v.selection.bg_fill = p.accent;
+        v.selection.stroke = Stroke::new(1.0f32, Color32::WHITE);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0f32, p.border);
+        v.widgets.noninteractive.fg_stroke.color = p.text;
+        for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+            w.corner_radius = CornerRadius::same(8);
+        }
+        v.widgets.inactive.weak_bg_fill = p.panel2;
+        v.widgets.inactive.bg_fill = p.panel2;
+        v.widgets.inactive.bg_stroke = Stroke::NONE;
+        v.widgets.hovered.weak_bg_fill = p.border;
+        v.widgets.hovered.bg_fill = p.border;
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0f32, p.accent);
+        v.widgets.active.weak_bg_fill = p.accent_weak;
+        v.widgets.active.bg_fill = p.accent;
+        v.popup_shadow = Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(if light { 40 } else { 120 }) };
+        ctx.set_theme(theme);
+        ctx.set_visuals_of(theme, v);
+        let fs = self.settings.font_size;
+        ctx.all_styles_mut(|s| {
+            s.text_styles = [
+                (TextStyle::Heading, FontId::proportional(fs * 1.45)),
+                (TextStyle::Body, FontId::proportional(fs)),
+                (TextStyle::Button, FontId::proportional(fs)),
+                (TextStyle::Small, FontId::proportional((fs * 0.82).max(10.0))),
+                (TextStyle::Monospace, FontId::monospace(fs * 0.92)),
+            ]
+            .into();
+            s.spacing.item_spacing = vec2(6.0, 4.0);
+            s.spacing.button_padding = vec2(8.0, 4.0);
+            s.interaction.selectable_labels = false;
+            s.interaction.tooltip_delay = 0.2;
+        });
+    }
+
+    // ---------- frame ----------
+
+    fn keys(&mut self, ctx: &Context, sh: &Shared) {
+        const NUMS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+        let (esc, f, t, num) = ctx.input(|i| {
+            let c = i.modifiers.command;
+            (i.key_pressed(Key::Escape), c && i.key_pressed(Key::F), c && i.key_pressed(Key::T), NUMS.iter().position(|k| c && i.key_pressed(*k)))
+        });
+        if esc {
+            if self.card.is_some() {
+                self.card = None;
+            } else if self.drawer {
+                self.drawer = false;
+            } else if self.add_open {
+                self.add_open = false;
+            } else if self.search_open {
+                self.search_open = false;
+                self.search.clear();
+            }
+        }
+        let ov = self.settings.overlay;
+        if f && !ov && sh.active.is_some() {
+            self.search_open = true;
+            self.focus_search = true;
+        }
+        if t && !ov {
+            self.add_open = true;
+            self.focus_add = true;
+        }
+        if let Some(n) = num {
+            if let Some(c) = sh.channels.get(n) {
+                self.actions.push(Action::Select(c.name.clone()));
+            }
+        }
+    }
+
+    fn header(&mut self, ctx: &Context, sh: &Shared) {
+        let p = self.pal;
+        let tabs: Vec<(String, u32, bool)> = sh.channels.iter().map(|c| (c.name.clone(), c.unread, c.mention)).collect();
+        let active = sh.active.clone();
+        TopBottomPanel::top("header")
+            .frame(Frame::new().fill(p.panel).inner_margin(Margin::symmetric(8, 6)))
+            .show_separator_line(true)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    self.logo_img(ui, 24.0);
+                    if ui.available_width() > 560.0 {
+                        ui.label(RichText::new("Sniddl").family(bold()).size(16.0));
+                    }
+                    let tabs_w = (ui.available_width() - 6.0 * 34.0).max(30.0);
+                    ui.allocate_ui_with_layout(vec2(tabs_w, 30.0), Layout::left_to_right(Align::Center), |ui| {
+                        ScrollArea::horizontal()
+                            .id_salt("tabs")
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for (name, unread, mention) in &tabs {
+                                        self.tab(ui, name, *unread, *mention, active.as_deref() == Some(name.as_str()));
+                                    }
+                                });
+                            });
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if icon_btn(ui, &p, "⚙", self.drawer, "Settings").clicked() {
+                            self.drawer = !self.drawer;
+                        }
+                        if icon_btn(ui, &p, "🎮", false, "Game overlay: a small see-through chat on top of your game (Ctrl+Shift+O)").clicked() {
+                            self.actions.push(Action::Overlay(true));
+                        }
+                        let pinned = self.settings.pinned;
+                        if icon_btn(ui, &p, "📌", pinned, if pinned { "Pinned on top — click to unpin" } else { "Keep Sniddl on top of other windows" }).clicked() {
+                            self.settings.pinned = !pinned;
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.settings.pinned {
+                                egui::WindowLevel::AlwaysOnTop
+                            } else {
+                                egui::WindowLevel::Normal
+                            }));
+                        }
+                        let on = !self.settings.sound_muted && self.settings.sound_when != "off";
+                        if icon_btn(ui, &p, if on { "🔔" } else { "🔕" }, on, if on { "Sound alerts on — click to mute" } else { "Sound alerts off — click to turn on" }).clicked() {
+                            if on {
+                                self.settings.sound_muted = true;
+                            } else {
+                                self.settings.sound_muted = false;
+                                if self.settings.sound_when == "off" {
+                                    self.settings.sound_when = "mentions".into();
+                                }
+                                sound::play(&self.settings.sound, self.settings.volume);
+                            }
+                            self.cfg_dirty = true;
+                        }
+                        if active.is_some() && icon_btn(ui, &p, "🔍", self.search_open, "Search this chat (Ctrl+F)").clicked() {
+                            self.search_open = !self.search_open;
+                            self.focus_search = self.search_open;
+                            if !self.search_open {
+                                self.search.clear();
+                            }
+                        }
+                        if icon_btn(ui, &p, "➕", self.add_open, "Open another channel (Ctrl+T)").clicked() {
+                            self.add_open = !self.add_open;
+                            self.focus_add = self.add_open;
+                        }
+                    });
+                });
+            });
+    }
+
+    fn logo_img(&self, ui: &mut Ui, size: f32) {
+        let img = egui::Image::new((self.logo.id(), vec2(size, size)));
+        if self.pal.light {
+            // the purple-on-dark logo sits on a dark tile in the light theme
+            Frame::new().fill(rgb(0x0f1115)).corner_radius(CornerRadius::same((size / 4.0) as u8)).inner_margin(Margin::same((size / 12.0) as i8)).show(ui, |ui| {
+                ui.add(img);
+            });
+        } else {
+            ui.add(img);
+        }
+    }
+
+    fn tab(&mut self, ui: &mut Ui, name: &str, unread: u32, mention: bool, active: bool) {
+        let p = self.pal;
+        let silent = self.settings.muted_channels.iter().any(|m| m == name);
+        let label = if silent { format!("🔕 {name}") } else { name.to_string() };
+        let g = ui.painter().layout_no_wrap(label, FontId::proportional(13.5), if active { p.text } else { p.muted });
+        let count = (unread > 0 && !active).then(|| if unread > 99 { "99+".to_string() } else { unread.to_string() });
+        let cg = count.map(|c| ui.painter().layout_no_wrap(c, FontId::proportional(11.0), Color32::WHITE));
+        let cw = cg.as_ref().map_or(0.0, |g| g.size().x.max(8.0) + 10.0 + 6.0);
+        let w = 10.0 + g.size().x + cw + 6.0 + 16.0 + 4.0;
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+        let x_rect = Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), vec2(18.0, 18.0));
+        let x_resp = ui.interact(x_rect, Id::new(("tab-x", name)), Sense::click());
+        let painter = ui.painter();
+        let fill = if active {
+            p.accent_weak
+        } else if resp.hovered() {
+            p.panel2
+        } else {
+            Color32::TRANSPARENT
+        };
+        painter.rect_filled(rect, 8.0, fill);
+        if active {
+            painter.rect_stroke(rect, 8.0, Stroke::new(1.0f32, p.accent.gamma_multiply(0.7)), StrokeKind::Inside);
+        }
+        let ty = rect.center().y - g.size().y / 2.0;
+        let mut x = rect.left() + 10.0;
+        let gw = g.size().x;
+        painter.galley(pos2(x, ty), g, p.text);
+        x += gw + 6.0;
+        if let Some(cg) = cg {
+            let pill = Rect::from_min_size(pos2(x, rect.center().y - 8.0), vec2(cg.size().x.max(8.0) + 10.0, 16.0));
+            painter.rect_filled(pill, 8.0, if mention { p.mention_border } else { p.accent });
+            painter.galley(pos2(pill.center().x - cg.size().x / 2.0, pill.center().y - cg.size().y / 2.0), cg, Color32::WHITE);
+        }
+        let xc = if x_resp.hovered() { p.text } else { p.muted };
+        if x_resp.hovered() {
+            painter.rect_filled(x_rect, 5.0, p.panel2);
+        }
+        let c = x_rect.center();
+        let s = Stroke::new(1.4f32, xc);
+        painter.line_segment([c + vec2(-4.0, -4.0), c + vec2(4.0, 4.0)], s);
+        painter.line_segment([c + vec2(4.0, -4.0), c + vec2(-4.0, 4.0)], s);
+        if x_resp.clicked() || resp.middle_clicked() {
+            self.actions.push(Action::Close(name.to_string()));
+        } else if resp.clicked() {
+            self.actions.push(Action::Select(name.to_string()));
+        }
+        resp.on_hover_text(format!("{name} — middle-click to close, right-click for sound")).context_menu(|ui| {
+            let text = if silent { "🔔  Play sounds for this channel" } else { "🔕  Mute sounds for this channel" };
+            if ui.button(text).clicked() {
+                self.actions.push(Action::ToggleChannelSound(name.to_string()));
+                ui.close_menu();
+            }
+        });
+    }
+
+    fn add_bar(&mut self, ctx: &Context) {
+        let p = self.pal;
+        TopBottomPanel::top("addbar").frame(Frame::new().fill(p.panel).inner_margin(Margin::symmetric(10, 6))).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 120.0).max(80.0);
+                let r = ui.add(TextEdit::singleline(&mut self.add_text).hint_text("Channel name or twitch.tv link").desired_width(w));
+                if std::mem::take(&mut self.focus_add) {
+                    r.request_focus();
+                }
+                if r.changed() {
+                    self.add_err = false;
+                }
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if ui.add(Button::new(RichText::new("Open").color(Color32::WHITE)).fill(p.accent)).clicked() || enter {
+                    if util::normalize(&self.add_text).is_some() {
+                        self.actions.push(Action::Open(std::mem::take(&mut self.add_text)));
+                        self.add_open = false;
+                    } else {
+                        self.add_err = true;
+                    }
+                }
+                if ui.add(Button::new("✕").frame(false)).on_hover_text("Close").clicked() {
+                    self.add_open = false;
+                }
+            });
+            if self.add_err {
+                ui.label(RichText::new("That doesn't look like a Twitch channel name.").color(p.mention_border).small());
+            }
+        });
+    }
+
+    fn update_bar(&mut self, ctx: &Context) {
+        let p = self.pal;
+        let st = self.upd.lock().unwrap().clone();
+        let show = match &st {
+            Upd::Available { version, .. } => self.upd_dismissed.as_deref() != Some(version.as_str()),
+            Upd::Downloading { .. } => true,
+            Upd::Ready { .. } => !self.upd_hide_ready,
+            Upd::Error { download, .. } => *download,
+            _ => false,
+        };
+        if !show {
+            return;
+        }
+        TopBottomPanel::top("updbar").frame(Frame::new().fill(p.accent_weak).inner_margin(Margin::symmetric(10, 6))).show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| match &st {
+                Upd::Available { version, .. } => {
+                    ui.label(format!("🎉 Sniddl {version} is available."));
+                    if ui.add(Button::new(RichText::new("Update now").color(Color32::WHITE)).fill(p.accent)).clicked() {
+                        update::download(self.upd.clone(), ctx.clone());
+                    }
+                    if ui.button("Later").clicked() {
+                        self.upd_dismissed = Some(version.clone());
+                    }
+                }
+                Upd::Downloading { pct, .. } => {
+                    ui.label(format!("Downloading update… {pct}%"));
+                    ui.add(egui::ProgressBar::new(*pct as f32 / 100.0).desired_width(120.0).desired_height(6.0));
+                }
+                Upd::Ready { version, path } => {
+                    ui.label(format!("✅ Sniddl {version} is ready."));
+                    if ui.add(Button::new(RichText::new("Restart to update").color(Color32::WHITE)).fill(p.accent)).clicked() {
+                        settings::save(&self.settings);
+                        if let Err(e) = update::install(path) {
+                            *self.upd.lock().unwrap() = Upd::Error { msg: format!("Couldn't install the update ({e})."), download: true };
+                        }
+                    }
+                    if ui.button("Later").clicked() {
+                        self.upd_hide_ready = true;
+                    }
+                }
+                Upd::Error { msg, .. } => {
+                    ui.label(format!("⚠ {msg}"));
+                    if ui.button("Try again").clicked() {
+                        update::check(self.upd.clone(), ctx.clone());
+                    }
+                    if ui.button("Dismiss").clicked() {
+                        *self.upd.lock().unwrap() = Upd::Idle;
+                    }
+                }
+                _ => {}
+            });
+        });
+    }
+
+    fn search_bar(&mut self, ctx: &Context) {
+        let p = self.pal;
+        TopBottomPanel::top("search").frame(Frame::new().fill(p.panel).inner_margin(Margin::symmetric(10, 6))).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("🔍").color(p.muted));
+                let w = (ui.available_width() - 130.0).max(80.0);
+                let r = ui.add(TextEdit::singleline(&mut self.search).hint_text("Search this chat (names and messages)").desired_width(w));
+                if std::mem::take(&mut self.focus_search) {
+                    r.request_focus();
+                }
+                if !self.search.trim().is_empty() {
+                    ui.label(RichText::new(format!("{} of {}", self.search_counts.0, self.search_counts.1)).small().color(p.muted));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(Button::new("✕").frame(false)).on_hover_text("Close search (Esc)").clicked() {
+                        self.search_open = false;
+                        self.search.clear();
+                    }
+                });
+            });
+        });
+    }
+
+    fn footer(&mut self, ctx: &Context, sh: &Shared) {
+        let p = self.pal;
+        TopBottomPanel::bottom("footer").frame(Frame::new().fill(p.panel).inner_margin(Margin::symmetric(10, 4))).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let (c, t) = match sh.conn {
+                    Conn::Online => (rgb(0x22c55e), "Connected"),
+                    Conn::Connecting => (rgb(0xf59e0b), "Connecting…"),
+                    Conn::Offline => (rgb(0xef4444), "Offline — retrying"),
+                };
+                let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 4.0, c);
+                ui.label(RichText::new(t).small().color(p.muted));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new("Read-only · signing in to chat comes later").small().color(p.muted));
+                });
+            });
+        });
+    }
+
+    fn overlay_empty(&mut self, ui: &mut Ui) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(ui.available_height() * 0.3);
+            ui.label("No chat open yet.");
+            if ui.button("Back to the normal window").clicked() {
+                self.actions.push(Action::Overlay(false));
+            }
+        });
+    }
+
+    // ---------- welcome ----------
+
+    fn welcome(&mut self, ui: &mut Ui, sh: &Shared) {
+        let p = self.pal;
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.16).max(24.0));
+                self.logo_img(ui, 96.0);
+                ui.add_space(10.0);
+                ui.label(RichText::new("Sniddl").family(bold()).size(28.0));
+                ui.label(RichText::new("Friendly, lightweight Twitch chat. Type a channel to start.").color(p.muted));
+                ui.add_space(16.0);
+                let r = ui.add(
+                    TextEdit::singleline(&mut self.welcome_text)
+                        .hint_text("Channel name or twitch.tv link")
+                        .desired_width(260.0)
+                        .margin(Margin::symmetric(10, 7)),
+                );
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                ui.add_space(6.0);
+                let open = ui
+                    .add(Button::new(RichText::new("Open chat").color(Color32::WHITE)).fill(p.accent).min_size(vec2(260.0, 34.0)).corner_radius(8))
+                    .clicked();
+                if open || enter {
+                    if self.welcome_text.trim().is_empty() {
+                        self.welcome_err = "Type a channel name first.".into();
+                    } else if util::normalize(&self.welcome_text).is_some() {
+                        self.actions.push(Action::Open(std::mem::take(&mut self.welcome_text)));
+                        self.welcome_err.clear();
+                    } else {
+                        self.welcome_err = "That doesn't look like a Twitch channel name. Names use letters, numbers and underscores.".into();
+                    }
+                }
+                if !self.welcome_err.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&self.welcome_err).color(p.mention_border).small());
+                }
+                let recent: Vec<String> = self.settings.recent.iter().filter(|n| sh.idx(n).is_none()).cloned().collect();
+                if !recent.is_empty() {
+                    ui.add_space(18.0);
+                    ui.label(RichText::new("Recently opened").small().color(p.muted));
+                    ui.add_space(4.0);
+                    ui.allocate_ui_with_layout(vec2(300.0, 0.0), Layout::left_to_right(Align::Center).with_main_wrap(true).with_main_align(Align::Center), |ui| {
+                        for n in recent {
+                            if ui.add(Button::new(&n).fill(p.panel2).corner_radius(14)).clicked() {
+                                self.actions.push(Action::Open(n));
+                            }
+                        }
+                    });
+                }
+            });
+        });
+    }
+
+    // ---------- chat ----------
+
+    fn chat(&mut self, ui: &mut Ui, sh: &mut Shared, im: &mut Images, i: usize) {
+        let p = self.pal;
+        let fs = self.settings.font_size;
+        let ch = &mut sh.channels[i];
+        if ch.lines.is_empty() {
+            let msg = if ch.joined {
+                format!("Connected to {}.\nWaiting for someone to say something…", ch.name)
+            } else if ch.join_at.map_or(false, |t| t.elapsed() > Duration::from_secs(7)) {
+                format!("🤔 Can't find “{}”.\nDouble-check the spelling. The channel may not exist, or may be banned.", ch.name)
+            } else {
+                format!("Joining {}…", ch.name)
+            };
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new(msg).color(p.muted));
+            });
+            if !ch.joined {
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+            }
+            return;
+        }
+        let query = if self.search_open { self.search.trim().to_lowercase() } else { String::new() };
+        let name = ch.name.clone();
+        let est = (fs * 1.45 + 6.0).round();
+        let mut sa = ScrollArea::vertical().id_salt(("chat", name.as_str())).auto_shrink([false, false]).stick_to_bottom(true);
+        if std::mem::take(&mut ch.jump) {
+            sa = sa.vertical_scroll_offset(1.0e9);
+        }
+        let total_n = ch.lines.len();
+        let mut shown = 0usize;
+        let lines = &mut ch.lines;
+        let layer = ui.layer_id();
+        let first_shape = self.settings.overlay.then(|| ui.ctx().graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0)));
+        let out = sa.show_viewport(ui, |ui, vp| {
+            let width = ui.available_width();
+            // Only lines near the visible part are laid out; the rest use their measured height.
+            let mut tops = Vec::with_capacity(lines.len());
+            let mut y = 0.0f32;
+            for l in lines.iter() {
+                let vis = query.is_empty() || l.search.contains(&query);
+                tops.push((y, vis));
+                if vis {
+                    shown += 1;
+                    y += if l.height > 0.0 { l.height } else { est };
+                }
+            }
+            ui.set_height(y);
+            let origin = ui.max_rect().min;
+            let mut changed = false;
+            for (k, l) in lines.iter_mut().enumerate() {
+                let (top, vis) = tops[k];
+                if !vis {
+                    continue;
+                }
+                let h = if l.height > 0.0 { l.height } else { est };
+                if top + h < vp.min.y - 150.0 {
+                    continue;
+                }
+                if top > vp.max.y + 150.0 {
+                    break;
+                }
+                let rect = Rect::from_min_size(origin + vec2(0.0, top), vec2(width, 4000.0));
+                let r = ui.scope_builder(UiBuilder::new().id_salt(l.uid).max_rect(rect), |ui| self.draw_line(ui, l, im, &name));
+                let mh = r.response.rect.height();
+                if (mh - l.height).abs() > 0.5 {
+                    l.height = mh;
+                    changed = true;
+                }
+            }
+            if changed {
+                ui.ctx().request_repaint();
+            }
+        });
+        self.search_counts = (shown, total_n);
+        if let Some(start) = first_shape {
+            outline_text(ui.ctx(), layer, start);
+        }
+        let ch = &mut sh.channels[i];
+        let max_off = (out.content_size.y - out.inner_rect.height()).max(0.0);
+        let off = out.state.offset.y;
+        if max_off - off < 40.0 {
+            ch.at_bottom = true;
+            ch.new_count = 0;
+        } else if off < ch.last_off - 2.0 {
+            ch.at_bottom = false; // only a real scroll up pauses
+        }
+        ch.last_off = off;
+        if !ch.at_bottom {
+            let r = out.inner_rect;
+            let text = if ch.new_count > 0 {
+                let n = if ch.new_count > 999 { "999+".to_string() } else { ch.new_count.to_string() };
+                format!("⬇  {n} new message{}", if ch.new_count == 1 { "" } else { "s" })
+            } else {
+                "⬇  Back to live chat".to_string()
+            };
+            let rect = Rect::from_center_size(pos2(r.center().x, r.bottom() - 26.0), vec2(210.0, 32.0));
+            if ui.put(rect, Button::new(RichText::new(text).color(Color32::WHITE)).fill(p.accent).corner_radius(16)).clicked() {
+                ch.jump = true;
+                ch.at_bottom = true;
+                ch.new_count = 0;
+            }
+            let tag = Rect::from_min_size(pos2(r.right() - 92.0, r.top() + 8.0), vec2(80.0, 22.0));
+            ui.painter().rect_filled(tag, 11.0, p.panel2);
+            ui.painter().text(tag.center(), Align2::CENTER_CENTER, "⏸ Paused", FontId::proportional(12.0), p.muted);
+        }
+    }
+
+    fn draw_line(&mut self, ui: &mut Ui, line: &Line, im: &mut Images, channel: &str) {
+        let p = self.pal;
+        let fs = self.settings.font_size;
+        let (fill, bar) = if line.mention {
+            (p.mention, Some(p.mention_border))
+        } else if line.hl {
+            (p.hl, Some(p.hl_border))
+        } else if matches!(line.kind, LineKind::Notice { .. }) {
+            (p.notice, Some(p.accent))
+        } else {
+            (Color32::TRANSPARENT, None)
+        };
+        let resp = Frame::new().fill(fill).inner_margin(Margin { left: 12, right: 10, top: 3, bottom: 3 }).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if line.removed {
+                ui.multiply_opacity(0.45);
+            }
+            match &line.kind {
+                LineKind::Sys(t) => {
+                    ui.add(Label::new(RichText::new(t).italics().color(p.muted)).wrap());
+                }
+                LineKind::Chat { time, badges, display, login_note, color, action, body } => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                        let compact = self.settings.overlay && self.settings.overlay_compact;
+                        if self.settings.timestamps && !compact {
+                            ui.label(RichText::new(time).color(p.muted).size((fs * 0.8).max(10.0)));
+                            ui.add_space(7.0);
+                        }
+                        if self.settings.badges && !compact {
+                            for b in badges {
+                                self.badge(ui, b);
+                            }
+                        }
+                        let c = util::readable(*color, p.light);
+                        let r = ui.add(Label::new(RichText::new(display).color(c).family(bold())).sense(Sense::click())).on_hover_cursor(CursorIcon::PointingHand);
+                        if r.clicked() {
+                            self.open_card(channel, &line.login, r.interact_pointer_pos());
+                        }
+                        if let Some(n) = login_note {
+                            ui.label(RichText::new(n).color(p.muted).size(fs * 0.85));
+                        }
+                        ui.label(if *action { " " } else { ": " });
+                        self.body(ui, body, action.then_some(c), im);
+                        if line.removed {
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("removed by a mod").italics().color(p.muted).size(fs * 0.8));
+                        }
+                    });
+                }
+                LineKind::Notice { title, who, body } => {
+                    ui.add(Label::new(RichText::new(title).family(bold())).wrap());
+                    if let (Some((disp, login, col)), Some(body)) = (who, body) {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                            let c = util::readable(*col, p.light);
+                            let r = ui.add(Label::new(RichText::new(disp).color(c).family(bold())).sense(Sense::click())).on_hover_cursor(CursorIcon::PointingHand);
+                            if r.clicked() {
+                                self.open_card(channel, login, r.interact_pointer_pos());
+                            }
+                            ui.label(": ");
+                            self.body(ui, body, None, im);
+                        });
+                    }
+                }
+            }
+        });
+        if let Some(c) = bar {
+            let r = resp.response.rect;
+            ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(3.0, r.height())), 0.0, c);
+        }
+    }
+
+    fn badge(&self, ui: &mut Ui, b: &util::Badge) {
+        let [r, g, bl] = b.color;
+        Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(r, g, bl, 60))
+            .corner_radius(4)
+            .inner_margin(Margin::symmetric(2, 0))
+            .show(ui, |ui| {
+                ui.label(RichText::new(b.glyph).size(self.settings.font_size * 0.85));
+            })
+            .response
+            .on_hover_text(&b.title);
+        ui.add_space(3.0);
+    }
+
+    fn body(&mut self, ui: &mut Ui, segs: &[Seg], tint: Option<Color32>, im: &mut Images) {
+        let p = self.pal;
+        for s in segs {
+            match s {
+                Seg::Text(t) => {
+                    let mut rt = RichText::new(t);
+                    if let Some(c) = tint {
+                        rt = rt.color(c).italics();
+                    }
+                    ui.add(Label::new(rt).wrap());
+                }
+                Seg::Link(t, url) => {
+                    let r = ui
+                        .add(Label::new(RichText::new(t).color(p.accent).underline()).wrap().sense(Sense::click()))
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(url);
+                    if r.clicked() {
+                        platform::open_url(url);
+                    }
+                }
+                Seg::At(t) => {
+                    ui.add(Label::new(RichText::new(t).family(bold()).color(tint.unwrap_or(p.text))).wrap());
+                }
+                Seg::Emote(e) => self.emote(ui, e, im),
+            }
+        }
+    }
+
+    fn emote(&mut self, ui: &mut Ui, e: &model::Emote, im: &mut Images) {
+        let h = (self.settings.font_size * 2.0).round();
+        let Some(a) = im.get(&e.url) else {
+            ui.add(Label::new(RichText::new(&e.name).color(self.pal.muted)).wrap());
+            return;
+        };
+        let now = self.now_ms();
+        let animate = self.settings.animate_emotes;
+        let (i, wait) = a.frame_at(now, animate);
+        self.note_anim(wait);
+        let w = (h * a.size[0] as f32 / a.size[1].max(1) as f32).min(h * 4.0);
+        let r = ui.add(a.frame(i, vec2(w, h)).sense(Sense::hover()));
+        if r.hovered() {
+            let big = im.get_big(&e.big);
+            let muted = self.pal.muted;
+            let mut next = None;
+            r.on_hover_ui(|ui| {
+                ui.vertical_centered(|ui| {
+                    let img = match &big {
+                        Some(b) => {
+                            let (j, wt) = b.frame_at(now, animate);
+                            next = wt;
+                            let bh = (b.size[1] as f32).min(112.0);
+                            b.frame(j, vec2(bh * b.size[0] as f32 / b.size[1].max(1) as f32, bh))
+                        }
+                        None => a.frame(i, vec2(w * 2.5, h * 2.5)),
+                    };
+                    ui.add(img);
+                    ui.label(RichText::new(&e.name).family(bold()));
+                    ui.label(RichText::new(format!("{} emote", e.source)).small().color(muted));
+                });
+            });
+            self.note_anim(next);
+        }
+    }
+
+    fn open_card(&mut self, channel: &str, login: &str, pos: Option<Pos2>) {
+        if login.is_empty() {
+            return;
+        }
+        self.card = Some(Card { channel: channel.to_string(), login: login.to_string(), pos: pos.unwrap_or(pos2(40.0, 80.0)), frame: self.frame_no });
+    }
+
+    fn card_ui(&mut self, ctx: &Context, sh: &Shared, im: &mut Images) {
+        let Some((chn, login, pos, opened)) = self.card.as_ref().map(|c| (c.channel.clone(), c.login.clone(), c.pos, c.frame)) else { return };
+        let Some(ci) = sh.idx(&chn) else {
+            self.card = None;
+            return;
+        };
+        let p = self.pal;
+        let u = sh.channels[ci].users.get(&login);
+        let display = u.map_or(login.clone(), |u| u.display.clone());
+        let color = u.map_or_else(|| util::hash_color(&login), |u| u.color);
+        let badges = u.map(|u| util::parse_badges(u.badges.as_deref(), u.months.as_deref())).unwrap_or_default();
+        let msgs: Vec<(String, model::Body)> = u.map(|u| u.msgs.iter().rev().cloned().collect()).unwrap_or_default();
+        let is_hl = self.settings.highlight_users.contains(&login);
+        let is_hidden = self.settings.hidden_users.contains(&login);
+        let screen = ctx.screen_rect();
+        let w = 320.0f32.min(screen.width() - 16.0);
+        let x = (pos.x + 12.0).min(screen.right() - w - 8.0).max(8.0);
+        let y = (pos.y - 20.0).min(screen.bottom() - 430.0).max(8.0);
+        let area = Area::new(Id::new("usercard")).order(Order::Foreground).fixed_pos(pos2(x, y)).show(ctx, |ui| {
+            Frame::new()
+                .fill(p.panel)
+                .stroke(Stroke::new(1.0f32, p.border))
+                .corner_radius(12)
+                .inner_margin(Margin::same(14))
+                .shadow(Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(if p.light { 50 } else { 130 }) })
+                .show(ui, |ui| {
+                    ui.set_width(w - 28.0);
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
+                        ui.painter().circle_filled(r.center(), 20.0, Color32::from_rgb(color[0], color[1], color[2]));
+                        let initial = display.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into());
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, initial, FontId::new(18.0, bold()), Color32::WHITE);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&display).family(bold()).size(16.0).color(util::readable(color, p.light)));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                for b in &badges {
+                                    self.badge(ui, b);
+                                }
+                                let n = msgs.len();
+                                ui.label(
+                                    RichText::new(if n > 0 { format!("{n} message{} since you opened this chat", if n == 1 { "" } else { "s" }) } else { "No messages seen yet".into() })
+                                        .small()
+                                        .color(p.muted),
+                                );
+                            });
+                        });
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let hl = Button::new(if is_hl { "★ Highlighted" } else { "☆ Highlight" }).fill(if is_hl { p.accent_weak } else { p.panel2 });
+                        if ui.add(hl).on_hover_text("Make their messages stand out").clicked() {
+                            self.actions.push(Action::ToggleHl(login.clone()));
+                        }
+                        if ui.add(Button::new(if is_hidden { "👁 Show again" } else { "🙈 Hide" }).fill(p.panel2)).on_hover_text("Stop seeing their messages").clicked() {
+                            self.actions.push(Action::ToggleHide(login.clone()));
+                        }
+                        if ui.add(Button::new("Twitch profile ↗").fill(p.panel2)).clicked() {
+                            platform::open_url(&format!("https://www.twitch.tv/{login}"));
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ScrollArea::vertical().max_height(230.0).auto_shrink([false, true]).show(ui, |ui| {
+                        if msgs.is_empty() {
+                            ui.label(RichText::new("Nothing yet.").color(p.muted));
+                        }
+                        for (t, b) in &msgs {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                                ui.label(RichText::new(t).small().color(p.muted));
+                                ui.add_space(7.0);
+                                self.body(ui, b, None, im);
+                            });
+                            ui.add_space(3.0);
+                        }
+                    });
+                });
+        });
+        let still_same = self.card.as_ref().map(|c| c.frame) == Some(opened);
+        if area.response.clicked_elsewhere() && self.frame_no > opened && still_same {
+            self.card = None;
+        }
+    }
+
+    // ---------- settings drawer ----------
+
+    fn drawer_ui(&mut self, ctx: &Context) {
+        if !self.drawer {
+            return;
+        }
+        let p = self.pal;
+        let screen = ctx.screen_rect();
+        Area::new(Id::new("scrim")).order(Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
+            let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(if p.light { 60 } else { 110 }));
+            if resp.clicked() {
+                self.drawer = false;
+            }
+        });
+        let w = 360.0f32.min(screen.width() - 12.0);
+        Area::new(Id::new("drawer")).order(Order::Foreground).fixed_pos(pos2(screen.right() - w, screen.top())).show(ctx, |ui| {
+            Frame::new().fill(p.panel).stroke(Stroke::new(1.0f32, p.border)).inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
+                ui.set_width(w - 32.0);
+                ui.set_height(screen.height() - 24.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Settings").family(bold()).size(17.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(Button::new("✕").frame(false)).on_hover_text("Close (Esc)").clicked() {
+                            self.drawer = false;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.settings_body(ui));
+            });
+        });
+    }
+
+    fn settings_body(&mut self, ui: &mut Ui) {
+        let p = self.pal;
+        let ctx = ui.ctx().clone();
+
+        section(ui, &p, "UPDATES");
+        ui.horizontal(|ui| {
+            ui.label(format!("You're on Sniddl v{}", update::VERSION));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let busy = matches!(*self.upd.lock().unwrap(), Upd::Checking | Upd::Downloading { .. });
+                if ui.add_enabled(!busy, Button::new("Check for updates")).clicked() {
+                    self.upd_dismissed = None;
+                    self.upd_hide_ready = false;
+                    if matches!(*self.upd.lock().unwrap(), Upd::Error { .. } | Upd::UpToDate) {
+                        *self.upd.lock().unwrap() = Upd::Idle;
+                    }
+                    update::check(self.upd.clone(), ctx.clone());
+                }
+            });
+        });
+        let status = match &*self.upd.lock().unwrap() {
+            Upd::Idle => String::new(),
+            Upd::Checking => "Checking for updates…".into(),
+            Upd::UpToDate => "You're up to date ✓".into(),
+            Upd::Available { version, .. } => format!("Version {version} is available."),
+            Upd::Downloading { version, pct } => format!("Downloading version {version}… {pct}%"),
+            Upd::Ready { version, .. } => format!("Version {version} is ready. Restart Sniddl to finish."),
+            Upd::Error { msg, .. } => msg.clone(),
+        };
+        if !status.is_empty() {
+            ui.label(RichText::new(status).small().color(p.muted));
+        }
+
+        section(ui, &p, "LOOK & FEEL");
+        row(ui, "Theme", |ui| {
+            seg(ui, &mut self.settings.theme, &[("dark", "Dark"), ("light", "Light"), ("system", "Auto")]);
+        });
+        row(ui, "Text size", |ui| {
+            ui.add(Slider::new(&mut self.settings.font_size, 11.0..=20.0).step_by(1.0).show_value(false));
+        });
+        ui.checkbox(&mut self.settings.timestamps, "Show time next to messages");
+        ui.checkbox(&mut self.settings.badges, "Show badges (mod, sub…)");
+        ui.checkbox(&mut self.settings.animate_emotes, "Animated emotes");
+        ui.label(RichText::new("Turning animations off makes Sniddl use even less of your GPU while you play.").small().color(p.muted));
+
+        section(ui, &p, "GAME OVERLAY");
+        ui.label(
+            RichText::new("Only one screen? Show chat in a small see-through window on top of your game.")
+                .small()
+                .color(p.muted),
+        );
+        ui.add_space(4.0);
+        if ui
+            .add(Button::new(RichText::new("🎮  Start game overlay").color(Color32::WHITE)).fill(p.accent).min_size(vec2(0.0, 30.0)).corner_radius(8))
+            .clicked()
+        {
+            self.actions.push(Action::Overlay(true));
+        }
+        row(ui, "Background", |ui| {
+            let mut v = (self.settings.overlay_opacity * 100.0).round();
+            if ui.add(Slider::new(&mut v, 0.0..=100.0).suffix("%")).changed() {
+                self.settings.overlay_opacity = v / 100.0;
+            }
+        });
+        ui.checkbox(&mut self.settings.overlay_compact, "Compact: hide time and badges in the overlay");
+        let keys = if self.hotkey_ok {
+            "Press Ctrl+Shift+O any time, even in a game, to start the overlay or lock it. Locked, your clicks go through to the game; press Ctrl+Shift+O again to unlock and move, resize or scroll it."
+        } else {
+            "Ctrl+Shift+O is already used by another app. Use the 🔒 button to lock the overlay, and Alt+Tab to Sniddl to unlock it."
+        };
+        ui.label(RichText::new(keys).small().color(p.muted));
+        ui.label(
+            RichText::new("Set your game to Borderless or Windowed fullscreen. In exclusive Fullscreen, Windows doesn't show other windows on top of the game.")
+                .small()
+                .color(p.muted),
+        );
+
+        section(ui, &p, "SOUND ALERTS");
+        ui.label(
+            RichText::new("Play a sound when a message arrives. Twitch doesn't share when someone is typing, so the sound plays when a message is sent.")
+                .small()
+                .color(p.muted),
+        );
+        ui.add_space(4.0);
+        ui.label("Play a sound for");
+        if seg(ui, &mut self.settings.sound_when, &[("off", "Off"), ("mentions", "Mentions"), ("highlights", "+ Highlights"), ("all", "Every message")]) {
+            if self.settings.sound_when != "off" {
+                self.settings.sound_muted = false;
+            }
+            self.cfg_dirty = true;
+        }
+        let hint = match self.settings.sound_when.as_str() {
+            "off" => "No sounds.".to_string(),
+            "mentions" if self.settings.username.is_empty() => "Add your Twitch name below so Sniddl knows when you are mentioned.".into(),
+            "mentions" => format!("When someone mentions {}.", self.settings.username),
+            "highlights" => "When you are mentioned, or a message matches your highlight words or people.".into(),
+            _ => "For every message. In busy chats, the setting below keeps it from turning into constant noise.".into(),
+        };
+        ui.label(RichText::new(hint).small().color(p.muted));
+        if self.settings.sound_when == "all" {
+            ui.add_space(6.0);
+            ui.label("In busy chats");
+            if seg(ui, &mut self.settings.sound_busy, &[("auto", "Auto"), ("every", "Every message"), ("fewer", "Fewer"), ("much-fewer", "Much fewer")]) {
+                self.cfg_dirty = true;
+            }
+            let busy_hint = match self.settings.sound_busy.as_str() {
+                "every" => "A sound for every message, however busy the chat is.",
+                "fewer" => "At most 10 sounds a minute for each channel.",
+                "much-fewer" => "At most 3 sounds a minute for each channel.",
+                _ => "Every message in small chats; fewer sounds the more people are chatting.",
+            };
+            ui.label(RichText::new(busy_hint).small().color(p.muted));
+            if ui.checkbox(&mut self.settings.sound_softer, "Softer sounds in busy chats").changed() {
+                self.cfg_dirty = true;
+            }
+            if let Some((name, chatters, rate, busyness)) = self.live.clone() {
+                let busy = match self.settings.sound_busy.as_str() {
+                    "every" => Busy::Every,
+                    "fewer" => Busy::Fewer,
+                    "much-fewer" => Busy::MuchFewer,
+                    _ => Busy::Auto,
+                };
+                let sounds = match model::busy_limit(busy, busyness) {
+                    None => "a sound for every message".to_string(),
+                    Some(n) => format!("at most {n} sounds a minute"),
+                };
+                let vol = if self.settings.sound_softer { (model::softness(busyness) * 100.0).round() as u32 } else { 100 };
+                let muted = self.settings.muted_channels.contains(&name);
+                let text = if muted {
+                    format!("{name} is muted (right-click its tab to change).")
+                } else {
+                    format!(
+                        "{name} right now: {chatters} {} chatting, {rate} message{} a minute → {sounds}{}.",
+                        if chatters == 1 { "person" } else { "people" },
+                        if rate == 1 { "" } else { "s" },
+                        if vol < 100 { format!(" at {vol}% volume") } else { String::new() }
+                    )
+                };
+                Frame::new().fill(p.panel2).corner_radius(8).inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
+                    ui.label(RichText::new(text).small());
+                });
+            }
+        }
+        ui.label(RichText::new("Right-click a channel's tab to mute or unmute just that channel.").small().color(p.muted));
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            for (id, name, _) in sound::SOUNDS {
+                let on = self.settings.sound == id;
+                let b = Button::new(format!("{name}  ▶")).selected(on).min_size(vec2(92.0, 28.0));
+                if ui.add(b).on_hover_text(format!("Use the {name} sound (plays a preview)")).clicked() {
+                    self.settings.sound = id.to_string();
+                    self.cfg_dirty = true;
+                    sound::play(id, self.settings.volume);
+                }
+            }
+        });
+        row(ui, "Volume", |ui| {
+            let mut v = (self.settings.volume * 100.0).round();
+            let r = ui.add(Slider::new(&mut v, 0.0..=100.0).show_value(false));
+            if r.changed() {
+                self.settings.volume = v / 100.0;
+                self.cfg_dirty = true;
+            }
+            if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                sound::play(&self.settings.sound, self.settings.volume);
+            }
+        });
+
+        section(ui, &p, "YOUR NAME");
+        ui.label(RichText::new("Messages that mention you get a red highlight (and a sound, if that's on).").small().color(p.muted));
+        let r = ui.add(TextEdit::singleline(&mut self.username_input).hint_text("Your Twitch name").desired_width(f32::INFINITY));
+        if r.lost_focus() {
+            let v = util::normalize(&self.username_input).unwrap_or_default();
+            self.username_input = v.clone();
+            if v != self.settings.username {
+                self.settings.username = v;
+                self.cfg_dirty = true;
+            }
+        }
+
+        section(ui, &p, "HIGHLIGHT WORDS");
+        ui.label(RichText::new("Messages containing these words get a yellow highlight. Press Enter to add.").small().color(p.muted));
+        let r = ui.add(TextEdit::singleline(&mut self.hl_input).hint_text("Add a word…").desired_width(f32::INFINITY));
+        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            let v = self.hl_input.trim().to_string();
+            if !v.is_empty() && !self.settings.highlights.contains(&v) {
+                self.settings.highlights.push(v);
+                self.cfg_dirty = true;
+                self.need_rehl = true;
+            }
+            self.hl_input.clear();
+            r.request_focus();
+        }
+        if chips(ui, &p, &mut self.settings.highlights) {
+            self.cfg_dirty = true;
+            self.need_rehl = true;
+        }
+
+        section(ui, &p, "HIGHLIGHTED PEOPLE");
+        ui.label(RichText::new("Click a name in chat and choose Highlight to add someone.").small().color(p.muted));
+        if chips(ui, &p, &mut self.settings.highlight_users) {
+            self.cfg_dirty = true;
+            self.need_rehl = true;
+        }
+
+        section(ui, &p, "HIDDEN PEOPLE");
+        ui.label(RichText::new("You won't see messages from these people. Press Enter to add.").small().color(p.muted));
+        let r = ui.add(TextEdit::singleline(&mut self.hide_input).hint_text("Add a name…").desired_width(f32::INFINITY));
+        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            if let Some(v) = util::normalize(&self.hide_input) {
+                if !self.settings.hidden_users.contains(&v) {
+                    self.settings.hidden_users.push(v);
+                    self.cfg_dirty = true;
+                    self.need_hidden = true;
+                }
+            }
+            self.hide_input.clear();
+            r.request_focus();
+        }
+        if chips(ui, &p, &mut self.settings.hidden_users) {
+            self.cfg_dirty = true;
+        }
+        ui.add_space(20.0);
+    }
+
+    fn track_window(&mut self, ctx: &Context) {
+        let (outer, inner, min, max) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.outer_rect, v.inner_rect, v.minimized, v.maximized)
+        });
+        // right after switching to/from the overlay the window is still changing size
+        if min == Some(true) || max == Some(true) || self.mode_changed.elapsed() < Duration::from_millis(1500) {
+            if self.mode_changed.elapsed() < Duration::from_millis(1600) {
+                ctx.request_repaint_after(Duration::from_millis(1600));
+            }
+            return;
+        }
+        if let (Some(o), Some(inr)) = (outer, inner) {
+            let w = Some([o.min.x.round(), o.min.y.round(), inr.width().round(), inr.height().round()]);
+            let slot = if self.settings.overlay { &mut self.settings.overlay_window } else { &mut self.settings.window };
+            if *slot != w {
+                *slot = w;
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.frame_no += 1;
+        self.next_anim = None;
+        self.apply_style(ctx);
+        let shared = self.shared.clone();
+        let images = self.images.clone();
+        let mut sh = shared.lock().unwrap();
+        if self.cfg_dirty {
+            self.sync_cfg(&mut sh);
+        }
+        // Ctrl+Shift+O, from anywhere: start the overlay, or lock/unlock it.
+        if self.hotkey_hit.swap(false, Ordering::SeqCst) {
+            if self.settings.overlay {
+                self.set_locked(&mut sh, !self.locked);
+            } else {
+                self.set_overlay(&mut sh, true);
+            }
+        }
+        // Switching to a locked overlay (Alt+Tab, taskbar) unlocks it.
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.was_focused && self.locked {
+            self.set_locked(&mut sh, false);
+        }
+        self.was_focused = focused;
+
+        let overlay = self.settings.overlay;
+        self.keys(ctx, &sh);
+        if !overlay {
+            self.header(ctx, &sh);
+            if self.add_open {
+                self.add_bar(ctx);
+            }
+            self.update_bar(ctx);
+            if self.search_open && sh.active.is_some() {
+                self.search_bar(ctx);
+            }
+            self.footer(ctx, &sh);
+        }
+        {
+            let mut im = images.lock().unwrap();
+            let frame = if overlay {
+                let a = (self.settings.overlay_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let [r, g, b, _] = self.pal.bg.to_array();
+                Frame::new().fill(Color32::from_rgba_unmultiplied(r, g, b, a)).corner_radius(10).inner_margin(Margin::symmetric(0, 4))
+            } else {
+                Frame::new().fill(self.pal.bg)
+            };
+            CentralPanel::default().frame(frame).show(ctx, |ui| {
+                match sh.active.clone().and_then(|a| sh.idx(&a)) {
+                    Some(i) => self.chat(ui, &mut sh, &mut im, i),
+                    None if overlay => self.overlay_empty(ui),
+                    None => self.welcome(ui, &sh),
+                }
+            });
+            self.card_ui(ctx, &sh, &mut im);
+            if self.last_prune.elapsed() > Duration::from_secs(10) {
+                self.last_prune = Instant::now();
+                im.prune(Duration::from_secs(120), Duration::from_secs(15));
+            }
+        }
+        if overlay {
+            self.overlay_controls(ctx, &sh);
+        } else {
+            if self.drawer {
+                self.live = sh.active.clone().and_then(|a| sh.idx(&a)).map(|i| {
+                    let ch = &mut sh.channels[i];
+                    ch.update_stats();
+                    (ch.name.clone(), ch.chatters, ch.rate, ch.busyness())
+                });
+                ctx.request_repaint_after(Duration::from_secs(2)); // keep the live numbers fresh
+            }
+            self.drawer_ui(ctx);
+        }
+        for a in std::mem::take(&mut self.actions) {
+            self.apply(a, &mut sh);
+        }
+        if self.cfg_dirty {
+            self.sync_cfg(&mut sh);
+        }
+        let title = match &sh.active {
+            Some(a) => format!("{a} — Sniddl"),
+            None => "Sniddl".to_string(),
+        };
+        drop(sh);
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+        self.track_window(ctx);
+        if self.last_save.elapsed() > Duration::from_secs(1) && self.settings != self.saved {
+            settings::save(&self.settings);
+            self.saved = self.settings.clone();
+            self.last_save = Instant::now();
+        }
+        if let Some(ms) = self.next_anim {
+            // cap animation at ~30 fps, ~15 fps when Sniddl isn't the focused window
+            let floor = if ctx.input(|i| i.focused) { 33 } else { 66 };
+            ctx.request_repaint_after(Duration::from_millis(ms.max(floor) as u64));
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        settings::save(&self.settings);
+    }
+
+    fn clear_color(&self, _visuals: &Visuals) -> [f32; 4] {
+        if self.settings.overlay {
+            [0.0; 4] // see-through; the chat panel paints its own (adjustable) background
+        } else {
+            self.pal.bg.to_normalized_gamma_f32()
+        }
+    }
+}
+
+// ---------- small widgets ----------
+
+fn toggle(list: &mut Vec<String>, v: &str) {
+    if let Some(i) = list.iter().position(|x| x == v) {
+        list.remove(i);
+    } else {
+        list.push(v.to_string());
+    }
+}
+
+/// Gives every piece of text painted since shape `start` a thin dark outline, so the overlay
+/// stays readable over bright parts of a game.
+fn outline_text(ctx: &Context, layer: egui::LayerId, start: usize) {
+    use egui::epaint::{Shape, TextShape};
+    ctx.graphics_mut(|g| {
+        let list = g.entry(layer);
+        let end = list.next_idx().0;
+        for idx in start..end {
+            list.mutate_shape(egui::layers::ShapeIdx(idx), |cs| {
+                if let Shape::Text(t) = &cs.shape {
+                    let shade = Color32::from_black_alpha((170.0 * t.opacity_factor) as u8);
+                    let mut parts: Vec<Shape> = [vec2(1.0, 1.0), vec2(-1.0, 1.0), vec2(1.0, -1.0), vec2(-1.0, -1.0)]
+                        .into_iter()
+                        .map(|o| Shape::Text(TextShape { pos: t.pos + o, underline: Stroke::NONE, ..t.clone() }.with_override_text_color(shade)))
+                        .collect();
+                    parts.push(cs.shape.clone());
+                    cs.shape = Shape::Vec(parts);
+                }
+            });
+        }
+    });
+}
+
+fn jump_to_live(sh: &mut Shared) {
+    if let Some(i) = sh.active.clone().and_then(|a| sh.idx(&a)) {
+        let ch = &mut sh.channels[i];
+        ch.jump = true;
+        ch.at_bottom = true;
+        ch.new_count = 0;
+    }
+}
+
+fn icon_btn(ui: &mut Ui, p: &Pal, glyph: &str, on: bool, tip: &str) -> Response {
+    let b = Button::new(RichText::new(glyph).size(15.0).color(if on { p.accent } else { p.muted }))
+        .fill(if on { p.accent_weak } else { Color32::TRANSPARENT })
+        .stroke(Stroke::NONE)
+        .corner_radius(8)
+        .min_size(vec2(30.0, 28.0));
+    ui.add(b).on_hover_text(tip)
+}
+
+fn section(ui: &mut Ui, p: &Pal, title: &str) {
+    ui.add_space(14.0);
+    ui.label(RichText::new(title).size(11.5).family(bold()).color(p.muted));
+    ui.add_space(4.0);
+}
+
+fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.with_layout(Layout::right_to_left(Align::Center), add);
+    });
+}
+
+fn seg(ui: &mut Ui, cur: &mut String, opts: &[(&str, &str)]) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (v, label) in opts {
+            if ui.add(Button::new(*label).selected(cur == v)).clicked() && cur != v {
+                *cur = v.to_string();
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+fn chips(ui: &mut Ui, p: &Pal, list: &mut Vec<String>) -> bool {
+    let mut remove = None;
+    ui.horizontal_wrapped(|ui| {
+        if list.is_empty() {
+            ui.label(RichText::new("None yet").italics().color(p.muted));
+        }
+        for (i, v) in list.iter().enumerate() {
+            Frame::new().fill(p.panel2).corner_radius(12).inner_margin(Margin::symmetric(8, 2)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(v);
+                    if ui.add(Button::new("×").frame(false).small()).on_hover_text("Remove").clicked() {
+                        remove = Some(i);
+                    }
+                });
+            });
+        }
+    });
+    match remove {
+        Some(i) => {
+            list.remove(i);
+            true
+        }
+        None => false,
+    }
+}
