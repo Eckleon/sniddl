@@ -60,10 +60,13 @@ Running copies find the new release within a few hours, or right away via **Sett
 
 ## Website
 
-The website is the `site/` folder: one plain `index.html` with its images, no build step. It's hosted on Cloudflare Pages as the project `sniddl`. To put changes live (needs Node and a Cloudflare login with access to that project, `npx wrangler login`):
+The website is the `site/` folder: one plain `index.html` with its images, no build step. It's hosted on Cloudflare Pages as the project `sniddl`, in the Cloudflare account `c294bf702f59376ebe37bf520e9432b5`. To put changes live (needs Node and a Cloudflare login with access to that account, `npx wrangler login`):
 
 ```powershell
+$env:CLOUDFLARE_ACCOUNT_ID = "c294bf702f59376ebe37bf520e9432b5"
 npx wrangler pages deploy site --project-name sniddl --branch main
 ```
+
+Setting the account ID tells Wrangler which account to use when your login can reach more than one.
 
 When you release a new version, update the version number, size and changes list in `site/index.html` too.
