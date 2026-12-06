@@ -1,0 +1,5 @@
+# Used only by tools/smoke.js with SNIDDL_UPDATE_TEST=1 (built apps get app-update.yml from electron-builder).
+owner: Eckleon
+repo: sniddl
+provider: github
+updaterCacheDirName: sniddl-updater

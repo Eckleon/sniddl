@@ -24,12 +24,12 @@ function send(next) {
   if (w && !w.isDestroyed()) w.webContents.send('update-status', status);
 }
 
-function friendlyError(err) {
+function friendlyError(err, phase) {
   const m = String((err && err.message) || err || '');
   if (/404|No published versions|latest\.yml/i.test(m)) return "No updates have been published yet.";
   if (/ENOTFOUND|ECONNREFUSED|ETIMEDOUT|net::|ENETUNREACH|EAI_AGAIN/i.test(m)) return "Couldn't reach the update server. Check your internet connection.";
   if (/sha512|checksum/i.test(m)) return 'The download was damaged. Please try again.';
-  return "Couldn't check for updates right now.";
+  return phase === 'download' ? "The update couldn't be downloaded. Please try again." : "Couldn't check for updates right now.";
 }
 
 function check() {
@@ -52,7 +52,7 @@ function setup(winGetter) {
     send({ state: 'downloading', percent: 0, version: status.version });
     return autoUpdater.downloadUpdate()
       .then(() => status)
-      .catch(err => { send({ state: 'error', phase: 'download', message: friendlyError(err), version: status.version }); return status; });
+      .catch(err => { send({ state: 'error', phase: 'download', message: friendlyError(err, 'download'), version: status.version }); return status; });
   });
   ipcMain.handle('update:install', () => {
     if (status.state !== 'downloaded') return false;
@@ -74,7 +74,7 @@ function setup(winGetter) {
   autoUpdater.on('download-progress', p => send({ state: 'downloading', percent: Math.round(p.percent || 0), version: status.version }));
   autoUpdater.on('update-downloaded', info => send({ state: 'downloaded', version: info.version }));
   autoUpdater.on('error', err => {
-    if (status.state === 'downloading') send({ state: 'error', phase: 'download', message: friendlyError(err), version: status.version });
+    if (status.state === 'downloading') send({ state: 'error', phase: 'download', message: friendlyError(err, 'download'), version: status.version });
   });
 
   // Quietly check shortly after start-up, then every few hours.

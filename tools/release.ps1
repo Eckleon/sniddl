@@ -27,24 +27,35 @@ Copy-Item "$root\package.json", "$root\package-lock.json", "$root\main.js", "$ro
 Copy-Item -Recurse "$root\app", "$root\build" $work
 New-Item -ItemType Junction -Path "$work\node_modules" -Target "$root\node_modules" | Out-Null
 
-$env:NODE_OPTIONS = '--preserve-symlinks --preserve-symlinks-main'
-$publishMode = 'never'
 if ($Publish) {
   $gh = (Get-Command gh -ErrorAction SilentlyContinue).Source
   if (-not $gh) { $gh = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Recurse -Filter gh.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName }
   if (-not $gh) { throw 'GitHub CLI (gh) not found. Install it and run: gh auth login' }
-  $env:GH_TOKEN = (& $gh auth token).Trim()
-  $publishMode = 'always'
+  $ErrorActionPreference = 'Continue'; & $gh release view "v$version" --repo Eckleon/sniddl *> $null; $exists = ($LASTEXITCODE -eq 0); $ErrorActionPreference = 'Stop'
+  if ($exists) { throw "Release v$version already exists. Bump ""version"" in package.json first." }
 }
 
+$env:NODE_OPTIONS = '--preserve-symlinks --preserve-symlinks-main'
 Push-Location $work
 try {
-  & npx electron-builder --win nsis portable --publish $publishMode
+  $ErrorActionPreference = 'Continue'
+  & npx electron-builder --win nsis portable --publish never
   if ($LASTEXITCODE -ne 0) { throw "electron-builder failed (exit $LASTEXITCODE)" }
 } finally {
+  $ErrorActionPreference = 'Stop'
   Pop-Location
-  Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
   Remove-Item Env:NODE_OPTIONS -ErrorAction SilentlyContinue
+}
+
+if ($Publish) {
+  # latest.yml tells installed copies which version is newest; the .blockmap lets them download only what changed.
+  $assets = @("Sniddl-Setup-$version.exe", "Sniddl-Setup-$version.exe.blockmap", "latest.yml", "Sniddl-Portable-$version.exe") | ForEach-Object { Join-Path "$work\dist" $_ }
+  foreach ($a in $assets) { if (-not (Test-Path $a)) { throw "Missing build file: $a" } }
+  $notes = "Download **Sniddl-Setup-$version.exe** to install (it updates itself after that), or **Sniddl-Portable-$version.exe** to run without installing."
+  $ErrorActionPreference = 'Continue'
+  & $gh release create "v$version" @assets --repo Eckleon/sniddl --title "Sniddl $version" --notes $notes --latest
+  if ($LASTEXITCODE -ne 0) { throw 'Publishing the GitHub release failed.' }
+  $ErrorActionPreference = 'Stop'
 }
 
 New-Item -ItemType Directory -Force "$root\dist" | Out-Null
