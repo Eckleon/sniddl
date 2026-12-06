@@ -11,6 +11,7 @@ A friendly Twitch chat app for Windows. Watch any channel's chat, with tabs, emo
 ## Features
 
 - **Tabs for every channel**, with unread counts and a red count when someone mentions you
+- **Twitch, YouTube and Kick** (Windows app): add a channel from any of them, or paste its link, and turn on **All in one tab** to read every open chat in one place, each line marked with where it came from. YouTube and Kick are read through their websites, no keys needed
 - **Scroll up to pause** the chat while you read; one click jumps back to live
 - **Emotes** from Twitch, 7TV, BTTV and FFZ (hover for a bigger view)
 - **Click any name** to see that person's recent messages, highlight them or hide them

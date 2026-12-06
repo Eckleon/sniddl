@@ -96,9 +96,90 @@ pub fn fmt_dur(s: u64) -> String {
     }
 }
 
+/// Turns what someone typed into a channel key (see model::ALL_KEY). Links and prefixes
+/// pick the platform ("youtube.com/@x", "youtu.be/ID", "kick.com/x", "yt:x", "kick:x");
+/// a bare name goes to `default`. None if it can't be a channel.
+pub fn channel_key(input: &str, default: crate::model::Platform) -> Option<String> {
+    use crate::model::{Platform, ALL_KEY};
+    let raw = input.trim();
+    if raw == ALL_KEY {
+        return Some(ALL_KEY.into());
+    }
+    let mut s = raw.to_string();
+    for p in ["https://", "http://"] {
+        if s.to_ascii_lowercase().starts_with(p) {
+            s = s[p.len()..].to_string();
+        }
+    }
+    for p in ["www.", "m.", "music."] {
+        if s.to_ascii_lowercase().starts_with(p) {
+            s = s[p.len()..].to_string();
+        }
+    }
+    let lower = s.to_ascii_lowercase();
+    let after = |p: &str| s[p.len()..].to_string();
+    if lower.starts_with("youtube.com/") || lower.starts_with("youtu.be/") || lower.starts_with("yt:") || lower.starts_with("youtube:") {
+        let rest = if lower.starts_with("youtu.be/") {
+            format!("watch?v={}", after("youtu.be/"))
+        } else if lower.starts_with("youtube.com/") {
+            after("youtube.com/")
+        } else if lower.starts_with("yt:") {
+            after("yt:")
+        } else {
+            after("youtube:")
+        };
+        return youtube_key(rest.trim());
+    }
+    if lower.starts_with("kick.com/") || lower.starts_with("kick:") {
+        let rest = if lower.starts_with("kick.com/") { after("kick.com/") } else { after("kick:") };
+        return kick_key(&rest);
+    }
+    if lower.starts_with("twitch.tv/") || lower.starts_with("twitch:") {
+        return normalize(&s);
+    }
+    match default {
+        Platform::YouTube => youtube_key(raw),
+        Platform::Kick => kick_key(raw),
+        _ => normalize(raw),
+    }
+}
+
+fn youtube_key(rest: &str) -> Option<String> {
+    let id_ok = |v: &str| v.len() == 11 && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let cut = |v: &str| v.split(['&', '?', '#', '/']).next().unwrap_or("").to_string();
+    let r = rest.trim().trim_start_matches('/');
+    if let Some(v) = r.strip_prefix("v:").or_else(|| r.split("v=").nth(1).filter(|_| r.starts_with("watch"))) {
+        let v = cut(v);
+        return id_ok(&v).then(|| format!("yt:v:{v}"));
+    }
+    for p in ["live/", "shorts/"] {
+        if let Some(v) = r.strip_prefix(p) {
+            let v = cut(v);
+            return id_ok(&v).then(|| format!("yt:v:{v}"));
+        }
+    }
+    if let Some(c) = r.strip_prefix("channel/").or_else(|| r.strip_prefix("c:")) {
+        let c = cut(c);
+        let ok = c.len() == 24 && c.starts_with("UC") && c.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        return ok.then(|| format!("yt:c:{c}"));
+    }
+    let h = cut(r.strip_prefix("@").unwrap_or(r)).to_lowercase();
+    let ok = (3..=30).contains(&h.len()) && h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    ok.then(|| format!("yt:@{h}"))
+}
+
+fn kick_key(rest: &str) -> Option<String> {
+    let s: String = rest.trim().trim_start_matches(['@', '/']).to_lowercase().chars().take_while(|c| !matches!(c, '/' | '?' | '#') && !c.is_whitespace()).collect();
+    let ok = (2..=30).contains(&s.len()) && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+    ok.then(|| format!("kick:{s}"))
+}
+
 /// "xQc", "#xqc", "https://twitch.tv/xqc?foo" -> "xqc". None if it can't be a channel name.
 pub fn normalize(input: &str) -> Option<String> {
     let mut s = input.trim().to_lowercase();
+    if let Some(r) = s.strip_prefix("twitch:") {
+        s = r.to_string();
+    }
     for p in ["https://", "http://"] {
         if let Some(r) = s.strip_prefix(p) {
             s = r.to_string();
@@ -156,6 +237,7 @@ pub fn link_url(token: &str) -> Option<String> {
     None
 }
 
+#[derive(Clone)]
 pub struct Badge {
     pub glyph: &'static str,
     pub color: [u8; 3],

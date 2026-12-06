@@ -10,6 +10,84 @@ use std::time::{Duration, Instant};
 pub const KEEP_LIVE: usize = 400; // lines kept while following live chat
 pub const KEEP_PAUSED: usize = 3000; // lines kept while scrolled up reading
 
+/// Every channel has a key: "xqc" (Twitch), "yt:@handle", "yt:v:VIDEOID", "yt:c:UC…" (YouTube),
+/// "kick:name" (Kick), or ALL_KEY for the tab that combines every open chat.
+pub const ALL_KEY: &str = "*all";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Platform {
+    Twitch,
+    YouTube,
+    Kick,
+    All,
+}
+
+impl Platform {
+    pub fn of(key: &str) -> Platform {
+        if key == ALL_KEY {
+            Platform::All
+        } else if key.starts_with("yt:") {
+            Platform::YouTube
+        } else if key.starts_with("kick:") {
+            Platform::Kick
+        } else {
+            Platform::Twitch
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Platform::Twitch => "Twitch",
+            Platform::YouTube => "YouTube",
+            Platform::Kick => "Kick",
+            Platform::All => "All chats",
+        }
+    }
+    pub fn glyph(self) -> &'static str {
+        match self {
+            Platform::Twitch => "T",
+            Platform::YouTube => "▶",
+            Platform::Kick => "K",
+            Platform::All => "∑",
+        }
+    }
+    pub fn color(self) -> [u8; 3] {
+        match self {
+            Platform::Twitch => [0x91, 0x46, 0xff],
+            Platform::YouTube => [0xff, 0x22, 0x22],
+            Platform::Kick => [0x53, 0xfc, 0x18],
+            Platform::All => [0x8a, 0x8f, 0x98],
+        }
+    }
+}
+
+/// The name shown for a channel key: "yt:@lofigirl" -> "@lofigirl", "kick:xqc" -> "xqc".
+pub fn short_name(key: &str) -> String {
+    if key == ALL_KEY {
+        return "All chats".into();
+    }
+    if let Some(v) = key.strip_prefix("yt:v:") {
+        return format!("video {v}");
+    }
+    if let Some(c) = key.strip_prefix("yt:c:") {
+        return format!("channel {}", &c[..c.len().min(10)]);
+    }
+    key.strip_prefix("yt:").or_else(|| key.strip_prefix("kick:")).unwrap_or(key).to_string()
+}
+
+/// A chat message from any platform, ready to add to a channel.
+pub struct ChatIn {
+    pub login: String,
+    pub display: String,
+    pub color: [u8; 3],
+    pub badges: Vec<Badge>,
+    pub time: String,
+    pub text: String,
+    pub body: Vec<Seg>,
+    pub msg_id: Option<String>,
+    pub action: bool,
+    pub quiet: bool, // older messages shown on joining: no sound
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Conn {
     Connecting,
@@ -41,6 +119,7 @@ pub enum Seg {
 
 pub type Body = Arc<Vec<Seg>>;
 
+#[derive(Clone)]
 pub enum LineKind {
     Chat {
         time: String,
@@ -59,8 +138,11 @@ pub enum LineKind {
     Sys(String),
 }
 
+#[derive(Clone)]
 pub struct Line {
     pub uid: u64,
+    /// In the combined tab: the channel key the line came from.
+    pub from: Option<Arc<str>>,
     pub kind: LineKind,
     pub msg_id: Option<String>,
     pub login: String,
@@ -265,10 +347,16 @@ impl Shared {
             return false;
         }
         let mut ch = Channel::new(name.to_string());
-        if self.conn == Conn::Online {
+        let plat = Platform::of(name);
+        if self.conn == Conn::Online || plat != Platform::Twitch {
             ch.join_at = Some(Instant::now());
         }
-        self.channels.push(ch);
+        if plat == Platform::All {
+            ch.joined = true;
+            self.channels.insert(0, ch); // the combined tab comes first
+        } else {
+            self.channels.push(ch);
+        }
         true
     }
 
@@ -303,6 +391,9 @@ impl Shared {
         self.conn = Conn::Offline;
         if was {
             for i in 0..self.channels.len() {
+                if Platform::of(&self.channels[i].name) != Platform::Twitch {
+                    continue;
+                }
                 self.channels[i].joined = false;
                 self.add_sys(i, "Lost connection — reconnecting…".into());
             }
@@ -318,7 +409,7 @@ impl Shared {
         if m.command == "001" {
             self.conn = Conn::Online;
             self.was_online = true;
-            for ch in &mut self.channels {
+            for ch in self.channels.iter_mut().filter(|c| Platform::of(&c.name) == Platform::Twitch) {
                 ch.join_at = Some(Instant::now());
             }
             return;
@@ -331,9 +422,8 @@ impl Shared {
             "CLEARCHAT" => self.on_clearchat(i, m),
             "CLEARMSG" => {
                 if let Some(id) = m.tag("target-msg-id") {
-                    if let Some(l) = self.channels[i].lines.iter_mut().find(|l| l.msg_id.as_deref() == Some(id)) {
-                        l.removed = true;
-                    }
+                    let key = self.channels[i].name.clone();
+                    self.remove_msg(&key, id);
                 }
             }
             "NOTICE" => {
@@ -342,6 +432,15 @@ impl Shared {
             }
             _ => {}
         }
+    }
+
+    /// Text with links, @names and the third-party emotes known for this channel.
+    pub fn text_segs(&self, key: &str, text: &str) -> Vec<Seg> {
+        let empty = HashMap::new();
+        let ch = self.idx(key).map_or(&empty, |i| &self.channels[i].emotes);
+        let mut out = Vec::new();
+        append_text(&mut out, text, ch, &self.global_emotes);
+        out
     }
 
     fn body(&self, i: usize, text: &str, emotes_tag: Option<&str>) -> Body {
@@ -360,9 +459,28 @@ impl Shared {
         let color = m.tag("color").and_then(util::parse_hex).unwrap_or_else(|| util::hash_color(&login));
         let time = util::fmt_time(m.tag("tmi-sent-ts").and_then(|t| t.parse().ok()));
         let months = util::sub_months(m.tag("badge-info"));
-        let body = self.body(i, &text, m.tag("emotes"));
+        let body = build_body(&text, m.tag("emotes"), &self.channels[i].emotes, &self.global_emotes);
+        let badges = util::parse_badges(m.tag("badges"), months.as_deref());
+        let c = ChatIn { login, display, color, badges, time, text, body, msg_id: m.tag("id").map(str::to_string), action, quiet: false };
+        self.add_chat_at(i, c);
+        if let Some(u) = self.channels[i].users.get_mut(&m.login()) {
+            u.badges = m.tag("badges").map(str::to_string);
+            u.months = months;
+        }
+    }
 
+    /// Adds a chat message from any platform to the channel with this key.
+    pub fn add_chat(&mut self, key: &str, c: ChatIn) {
+        if let Some(i) = self.idx(key) {
+            self.add_chat_at(i, c);
+        }
+    }
+
+    fn add_chat_at(&mut self, i: usize, c: ChatIn) {
+        let ChatIn { login, display, color, badges, time, text, body, msg_id, action, quiet } = c;
+        let body: Body = Arc::new(body);
         let ch = &mut self.channels[i];
+        ch.joined = true;
         let u = ch.users.entry(login.clone()).or_insert_with(|| UserInfo {
             display: display.clone(),
             color,
@@ -374,13 +492,13 @@ impl Shared {
         u.last_seen = Instant::now();
         u.display = display.clone();
         u.color = color;
-        u.badges = m.tag("badges").map(str::to_string);
-        u.months = months.clone();
         u.msgs.push_back((time.clone(), body.clone()));
         if u.msgs.len() > 50 {
             u.msgs.pop_front();
         }
-        ch.times.push_back(Instant::now());
+        if !quiet {
+            ch.times.push_back(Instant::now());
+        }
         ch.update_stats();
 
         if self.cfg.hidden_users.iter().any(|h| *h == login) {
@@ -389,20 +507,13 @@ impl Shared {
         let lt = text.to_lowercase();
         let mention = util::is_mention(&lt, &login, &self.cfg.username);
         let hl = !mention && self.is_hl(&login, &lt);
-        let login_note = (display.to_lowercase() != login).then(|| format!(" ({login})"));
+        let login_note = (display.to_lowercase() != login && !display.starts_with('@')).then(|| format!(" ({login})"));
         let uid = self.uid();
         let line = Line {
             uid,
-            kind: LineKind::Chat {
-                time,
-                badges: util::parse_badges(m.tag("badges"), months.as_deref()),
-                display: display.clone(),
-                login_note,
-                color,
-                action,
-                body,
-            },
-            msg_id: m.tag("id").map(str::to_string),
+            from: None,
+            kind: LineKind::Chat { time, badges, display: display.clone(), login_note, color, action, body },
+            msg_id,
             search: format!("{display} {login} {text}").to_lowercase(),
             text_lower: lt,
             login,
@@ -412,7 +523,70 @@ impl Shared {
             height: 0.0,
         };
         self.push(i, line);
-        self.alert(i, if mention { 3 } else if hl { 2 } else { 1 });
+        if !quiet {
+            self.alert(i, if mention { 3 } else if hl { 2 } else { 1 });
+        }
+    }
+
+    /// Adds an event line (Super Chat, membership, sub…) from YouTube or Kick.
+    pub fn add_notice(&mut self, key: &str, title: String, who: Option<(String, String, [u8; 3])>, text: Option<(String, Vec<Seg>)>) {
+        let Some(i) = self.idx(key) else { return };
+        let login = who.as_ref().map(|w| w.1.clone()).unwrap_or_default();
+        let (text_s, body) = match text {
+            Some((t, b)) => (t, Some(Arc::new(b))),
+            None => (String::new(), None),
+        };
+        let uid = self.uid();
+        let line = Line {
+            uid,
+            from: None,
+            search: format!("{title} {text_s} {login}").to_lowercase(),
+            text_lower: text_s.to_lowercase(),
+            kind: LineKind::Notice { title, who, body },
+            msg_id: None,
+            login,
+            removed: false,
+            mention: false,
+            hl: false,
+            height: 0.0,
+        };
+        self.push(i, line);
+    }
+
+    pub fn add_sys_key(&mut self, key: &str, text: String) {
+        if let Some(i) = self.idx(key) {
+            self.add_sys(i, text);
+        }
+    }
+
+    pub fn set_joined(&mut self, key: &str, joined: bool) {
+        if let Some(i) = self.idx(key) {
+            self.channels[i].joined = joined;
+        }
+    }
+
+    /// Marks one message as removed by a moderator, here and in the combined tab.
+    pub fn remove_msg(&mut self, key: &str, id: &str) {
+        for ch in self.channels.iter_mut().filter(|c| c.name == key || c.name == ALL_KEY) {
+            for l in ch.lines.iter_mut().filter(|l| l.msg_id.as_deref() == Some(id)) {
+                l.removed = true;
+            }
+        }
+    }
+
+    /// Marks everything one person said as removed (timeout or ban), here and in the combined tab.
+    pub fn remove_user(&mut self, key: &str, login: &str) {
+        for ch in self.channels.iter_mut() {
+            let all = ch.name == ALL_KEY;
+            if ch.name != key && !all {
+                continue;
+            }
+            for l in ch.lines.iter_mut() {
+                if l.login == login && matches!(l.kind, LineKind::Chat { .. }) && (!all || l.from.as_deref() == Some(key)) {
+                    l.removed = true;
+                }
+            }
+        }
     }
 
     fn is_hl(&self, login: &str, lower_text: &str) -> bool {
@@ -449,6 +623,7 @@ impl Shared {
         let uid = self.uid();
         let line = Line {
             uid,
+            from: None,
             kind: LineKind::Notice { title, who, body },
             msg_id: None,
             search: format!("{} {} {}", sys.unwrap_or(""), text.as_deref().unwrap_or(""), login).to_lowercase(),
@@ -496,9 +671,8 @@ impl Shared {
             self.add_sys(i, "A moderator cleared the chat.".into());
             return;
         };
-        for l in self.channels[i].lines.iter_mut().filter(|l| l.login == target && matches!(l.kind, LineKind::Chat { .. })) {
-            l.removed = true;
-        }
+        let key = self.channels[i].name.clone();
+        self.remove_user(&key, &target);
         let msg = match m.tag("ban-duration").and_then(|d| d.parse::<u64>().ok()) {
             Some(d) => format!("{target} was timed out for {}.", util::fmt_dur(d)),
             None => format!("{target} was banned from this chat."),
@@ -510,6 +684,7 @@ impl Shared {
         let uid = self.uid();
         let line = Line {
             uid,
+            from: None,
             search: text.to_lowercase(),
             kind: LineKind::Sys(text),
             msg_id: None,
@@ -524,6 +699,20 @@ impl Shared {
     }
 
     fn push(&mut self, i: usize, line: Line) {
+        // The combined tab gets a copy of every chat message and event from the other tabs.
+        if self.channels[i].name != ALL_KEY && !matches!(line.kind, LineKind::Sys(_)) {
+            if let Some(a) = self.idx(ALL_KEY) {
+                let mut copy = line.clone();
+                copy.uid = self.uid();
+                copy.from = Some(self.channels[i].name.as_str().into());
+                copy.height = 0.0;
+                self.push_one(a, copy);
+            }
+        }
+        self.push_one(i, line);
+    }
+
+    fn push_one(&mut self, i: usize, line: Line) {
         let is_active = self.active.as_deref() == Some(self.channels[i].name.as_str());
         let ch = &mut self.channels[i];
         let mention = line.mention;
@@ -613,6 +802,14 @@ impl Shared {
         };
         map.extend(list);
     }
+}
+
+/// Text with links and @names picked out, and no emotes.
+pub fn plain_segs(text: &str) -> Vec<Seg> {
+    let none = HashMap::new();
+    let mut out = Vec::new();
+    append_text(&mut out, text, &none, &none);
+    out
 }
 
 pub fn build_body(text: &str, emotes_tag: Option<&str>, ch: &HashMap<String, EmoteDef>, global: &HashMap<String, EmoteDef>) -> Vec<Seg> {

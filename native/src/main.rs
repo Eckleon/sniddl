@@ -2,6 +2,7 @@
 //! Sniddl — a light, friendly Twitch chat reader. Native Rust build.
 
 mod irc;
+mod live;
 mod model;
 mod net;
 mod platform;
@@ -26,7 +27,9 @@ pub fn logo_rgba() -> (Vec<u8>, u32, u32) {
 
 fn main() -> eframe::Result<()> {
     let updated = std::env::args().any(|a| a == "--updated");
-    if !platform::claim_single_instance(updated) {
+    // A copy with its own settings folder (SNIDDL_DATA_DIR, used for testing) may run alongside.
+    let separate = std::env::var_os("SNIDDL_DATA_DIR").is_some();
+    if !separate && !platform::claim_single_instance(updated) {
         return Ok(()); // the open Sniddl was asked to come to the front
     }
     update::cleanup_old();

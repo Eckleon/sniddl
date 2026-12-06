@@ -2,7 +2,7 @@
 //! egui only redraws when something changes (new chat, mouse, an animated emote on screen),
 //! so a quiet Sniddl uses almost no CPU.
 use crate::irc::IrcCmd;
-use crate::model::{self, Busy, ChatCfg, Conn, Line, LineKind, Seg, Shared, SoundWhen};
+use crate::model::{self, short_name, Busy, ChatCfg, Conn, Line, LineKind, Platform, Seg, Shared, SoundWhen, ALL_KEY};
 use crate::net::{self, Images, Job};
 use crate::settings::{self, Settings};
 use crate::update::{self, State as Upd};
@@ -151,6 +151,9 @@ pub struct App {
     hotkey_ok: bool,
     was_focused: bool,
     live: Option<(String, u32, u32, u32)>, // active channel: name, people chatting, messages a minute, busyness
+    // YouTube and Kick chats each have a reader thread; setting the flag stops it
+    readers: std::collections::HashMap<String, Arc<AtomicBool>>,
+    add_platform: Platform,
 }
 
 const BOLD: &str = "bold";
@@ -224,6 +227,8 @@ impl App {
             hotkey_ok,
             was_focused: false,
             live: None,
+            readers: Default::default(),
+            add_platform: Platform::Twitch,
         };
         let mut sh = shared.lock().unwrap();
         app.sync_cfg(&mut sh);
@@ -281,13 +286,24 @@ impl App {
     }
 
     fn open_channel(&mut self, sh: &mut Shared, input: &str, focus: bool) -> bool {
-        let Some(name) = util::normalize(input) else { return false };
+        let Some(name) = util::channel_key(input, Platform::Twitch) else { return false };
         if sh.open(&name) {
-            let _ = self.irc.send(IrcCmd::Join(name.clone()));
+            match Platform::of(&name) {
+                Platform::Twitch => {
+                    let _ = self.irc.send(IrcCmd::Join(name.clone()));
+                }
+                Platform::YouTube | Platform::Kick => {
+                    let stop = crate::live::spawn(name.clone(), self.shared.clone(), self.ctx.clone());
+                    self.readers.insert(name.clone(), stop);
+                }
+                Platform::All => {}
+            }
         }
-        self.settings.recent.retain(|r| *r != name);
-        self.settings.recent.insert(0, name.clone());
-        self.settings.recent.truncate(8);
+        if name != ALL_KEY {
+            self.settings.recent.retain(|r| *r != name);
+            self.settings.recent.insert(0, name.clone());
+            self.settings.recent.truncate(8);
+        }
         if focus || sh.active.is_none() {
             sh.select(&name);
         }
@@ -299,7 +315,16 @@ impl App {
         match a {
             Action::Select(n) => sh.select(&n),
             Action::Close(n) => {
-                let _ = self.irc.send(IrcCmd::Part(n.clone()));
+                match Platform::of(&n) {
+                    Platform::Twitch => {
+                        let _ = self.irc.send(IrcCmd::Part(n.clone()));
+                    }
+                    _ => {
+                        if let Some(stop) = self.readers.remove(&n) {
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
                 if let Some(next) = sh.close(&n) {
                     sh.select(&next);
                 }
@@ -427,7 +452,9 @@ impl App {
                                         ui.spacing_mut().item_spacing.x = 3.0;
                                         for (name, unread, mention) in &tabs {
                                             let on = active.as_deref() == Some(name.as_str());
-                                            let label = if *unread > 0 && !on { format!("{name} · {}", unread.min(&99)) } else { name.clone() };
+                                            let g = Platform::of(name).glyph();
+                                            let short = short_name(name);
+                                            let label = if *unread > 0 && !on { format!("{g} {short} · {}", unread.min(&99)) } else { format!("{g} {short}") };
                                             let col = if *mention && !on { p.mention_border } else { p.text };
                                             let b = Button::new(RichText::new(label).size(12.5).color(col)).selected(on).min_size(vec2(0.0, 22.0));
                                             if ui.add(b).clicked() {
@@ -679,12 +706,17 @@ impl App {
     fn tab(&mut self, ui: &mut Ui, name: &str, unread: u32, mention: bool, active: bool) {
         let p = self.pal;
         let silent = self.settings.muted_channels.iter().any(|m| m == name);
-        let label = if silent { format!("🔕 {name}") } else { name.to_string() };
+        let plat = Platform::of(name);
+        let short = short_name(name);
+        let label = if silent { format!("🔕 {short}") } else { short.clone() };
         let g = ui.painter().layout_no_wrap(label, FontId::proportional(13.5), if active { p.text } else { p.muted });
         let count = (unread > 0 && !active).then(|| if unread > 99 { "99+".to_string() } else { unread.to_string() });
         let cg = count.map(|c| ui.painter().layout_no_wrap(c, FontId::proportional(11.0), Color32::WHITE));
         let cw = cg.as_ref().map_or(0.0, |g| g.size().x.max(8.0) + 10.0 + 6.0);
-        let w = 10.0 + g.size().x + cw + 6.0 + 16.0 + 4.0;
+        // a small platform mark before the name, so "xqc" on Twitch and on Kick can be told apart
+        let pg = ui.painter().layout_no_wrap(plat.glyph().to_string(), FontId::proportional(10.0), Color32::WHITE);
+        let pw = pg.size().x.max(8.0) + 8.0;
+        let w = 8.0 + pw + 5.0 + g.size().x + cw + 6.0 + 16.0 + 4.0;
         let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
         let x_rect = Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), vec2(18.0, 18.0));
         let x_resp = ui.interact(x_rect, Id::new(("tab-x", name)), Sense::click());
@@ -700,8 +732,12 @@ impl App {
         if active {
             painter.rect_stroke(rect, 8.0, Stroke::new(1.0f32, p.accent.gamma_multiply(0.7)), StrokeKind::Inside);
         }
+        let [pr, pgc, pb] = plat.color();
+        let mark = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 8.0), vec2(pw, 16.0));
+        painter.rect_filled(mark, 4.0, Color32::from_rgb(pr, pgc, pb).gamma_multiply(if active { 0.9 } else { 0.6 }));
+        painter.galley(pos2(mark.center().x - pg.size().x / 2.0, mark.center().y - pg.size().y / 2.0), pg, Color32::WHITE);
         let ty = rect.center().y - g.size().y / 2.0;
-        let mut x = rect.left() + 10.0;
+        let mut x = mark.right() + 5.0;
         let gw = g.size().x;
         painter.galley(pos2(x, ty), g, p.text);
         x += gw + 6.0;
@@ -723,7 +759,12 @@ impl App {
         } else if resp.clicked() {
             self.actions.push(Action::Select(name.to_string()));
         }
-        resp.on_hover_text(format!("{name} — middle-click to close, right-click for sound")).context_menu(|ui| {
+        let tip = if plat == Platform::All {
+            "Every open chat in one place — middle-click to close, right-click for sound".to_string()
+        } else {
+            format!("{short} on {} — middle-click to close, right-click for sound", plat.name())
+        };
+        resp.on_hover_text(tip).context_menu(|ui| {
             let text = if silent { "🔔  Play sounds for this channel" } else { "🔕  Mute sounds for this channel" };
             if ui.button(text).clicked() {
                 self.actions.push(Action::ToggleChannelSound(name.to_string()));
@@ -732,12 +773,41 @@ impl App {
         });
     }
 
-    fn add_bar(&mut self, ctx: &Context) {
+    fn add_bar(&mut self, ctx: &Context, sh: &Shared) {
         let p = self.pal;
         TopBottomPanel::top("addbar").frame(Frame::new().fill(p.panel).inner_margin(Margin::symmetric(10, 6))).show(ctx, |ui| {
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for plat in [Platform::Twitch, Platform::YouTube, Platform::Kick] {
+                    let on = self.add_platform == plat;
+                    let [r, g, b] = plat.color();
+                    let col = Color32::from_rgb(r, g, b);
+                    let btn = Button::new(RichText::new(format!("{} {}", plat.glyph(), plat.name())).color(if on { Color32::WHITE } else { p.text }))
+                        .fill(if on { col.gamma_multiply(0.75) } else { p.panel2 })
+                        .corner_radius(6);
+                    if ui.add(btn).on_hover_text(format!("Open a {} channel", plat.name())).clicked() {
+                        self.add_platform = plat;
+                        self.add_err = false;
+                        self.focus_add = true;
+                    }
+                }
+                ui.add_space(6.0);
+                let all_open = sh.idx(ALL_KEY).is_some();
+                let tip = if all_open { "Close the tab that combines every chat" } else { "Add a tab that shows every open chat together, each message marked with its platform" };
+                if ui.add(Button::new("∑ All in one tab").selected(all_open).corner_radius(6)).on_hover_text(tip).clicked() {
+                    self.actions.push(if all_open { Action::Close(ALL_KEY.into()) } else { Action::Open(ALL_KEY.into()) });
+                    self.add_open = false;
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let hint = match self.add_platform {
+                    Platform::YouTube => "@handle or youtube.com link",
+                    Platform::Kick => "Kick name or kick.com link",
+                    _ => "Channel name or twitch.tv link",
+                };
                 let w = (ui.available_width() - 120.0).max(80.0);
-                let r = ui.add(TextEdit::singleline(&mut self.add_text).hint_text("Channel name or twitch.tv link").desired_width(w));
+                let r = ui.add(TextEdit::singleline(&mut self.add_text).hint_text(hint).desired_width(w));
                 if std::mem::take(&mut self.focus_add) {
                     r.request_focus();
                 }
@@ -746,11 +816,13 @@ impl App {
                 }
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if ui.add(Button::new(RichText::new("Open").color(Color32::WHITE)).fill(p.accent)).clicked() || enter {
-                    if util::normalize(&self.add_text).is_some() {
-                        self.actions.push(Action::Open(std::mem::take(&mut self.add_text)));
-                        self.add_open = false;
-                    } else {
-                        self.add_err = true;
+                    match util::channel_key(&self.add_text, self.add_platform) {
+                        Some(key) => {
+                            self.add_text.clear();
+                            self.actions.push(Action::Open(key));
+                            self.add_open = false;
+                        }
+                        None => self.add_err = true,
                     }
                 }
                 if ui.add(Button::new("✕").frame(false)).on_hover_text("Close").clicked() {
@@ -758,7 +830,12 @@ impl App {
                 }
             });
             if self.add_err {
-                ui.label(RichText::new("That doesn't look like a Twitch channel name.").color(p.mention_border).small());
+                let msg = match self.add_platform {
+                    Platform::YouTube => "That doesn't look like a YouTube channel. Try their @handle, or paste a youtube.com link.",
+                    Platform::Kick => "That doesn't look like a Kick channel name.",
+                    _ => "That doesn't look like a Twitch channel name.",
+                };
+                ui.label(RichText::new(msg).color(p.mention_border).small());
             }
         });
     }
@@ -879,11 +956,12 @@ impl App {
                 self.logo_img(ui, 96.0);
                 ui.add_space(10.0);
                 ui.label(RichText::new("Sniddl").family(bold()).size(28.0));
-                ui.label(RichText::new("Friendly, lightweight Twitch chat. Type a channel to start.").color(p.muted));
+                ui.label(RichText::new("Friendly, lightweight Twitch, YouTube and Kick chat.").color(p.muted));
+                ui.label(RichText::new("Type a Twitch channel, or paste a YouTube or Kick link.").color(p.muted));
                 ui.add_space(16.0);
                 let r = ui.add(
                     TextEdit::singleline(&mut self.welcome_text)
-                        .hint_text("Channel name or twitch.tv link")
+                        .hint_text("Channel name or link")
                         .desired_width(260.0)
                         .margin(Margin::symmetric(10, 7)),
                 );
@@ -895,11 +973,12 @@ impl App {
                 if open || enter {
                     if self.welcome_text.trim().is_empty() {
                         self.welcome_err = "Type a channel name first.".into();
-                    } else if util::normalize(&self.welcome_text).is_some() {
-                        self.actions.push(Action::Open(std::mem::take(&mut self.welcome_text)));
+                    } else if let Some(key) = util::channel_key(&self.welcome_text, Platform::Twitch) {
+                        self.welcome_text.clear();
+                        self.actions.push(Action::Open(key));
                         self.welcome_err.clear();
                     } else {
-                        self.welcome_err = "That doesn't look like a Twitch channel name. Names use letters, numbers and underscores.".into();
+                        self.welcome_err = "That doesn't look like a channel. Twitch names use letters, numbers and underscores; for YouTube or Kick, paste a link (or type yt:@handle or kick:name).".into();
                     }
                 }
                 if !self.welcome_err.is_empty() {
@@ -913,7 +992,8 @@ impl App {
                     ui.add_space(4.0);
                     ui.allocate_ui_with_layout(vec2(300.0, 0.0), Layout::left_to_right(Align::Center).with_main_wrap(true).with_main_align(Align::Center), |ui| {
                         for n in recent {
-                            if ui.add(Button::new(&n).fill(p.panel2).corner_radius(14)).clicked() {
+                            let label = format!("{} {}", Platform::of(&n).glyph(), short_name(&n));
+                            if ui.add(Button::new(label).fill(p.panel2).corner_radius(14)).on_hover_text(Platform::of(&n).name()).clicked() {
                                 self.actions.push(Action::Open(n));
                             }
                         }
@@ -930,12 +1010,18 @@ impl App {
         let fs = self.settings.font_size;
         let ch = &mut sh.channels[i];
         if ch.lines.is_empty() {
-            let msg = if ch.joined {
-                format!("Connected to {}.\nWaiting for someone to say something…", ch.name)
+            let plat = Platform::of(&ch.name);
+            let short = short_name(&ch.name);
+            let msg = if plat == Platform::All {
+                "Messages from every open chat show up here, each marked T (Twitch), ▶ (YouTube) or K (Kick).\nOpen more channels with ➕.".to_string()
+            } else if ch.joined {
+                format!("Connected to {short}.\nWaiting for someone to say something…")
+            } else if plat != Platform::Twitch {
+                format!("Connecting to {short}'s {} chat…", plat.name())
             } else if ch.join_at.map_or(false, |t| t.elapsed() > Duration::from_secs(7)) {
-                format!("🤔 Can't find “{}”.\nDouble-check the spelling. The channel may not exist, or may be banned.", ch.name)
+                format!("🤔 Can't find “{short}”.\nDouble-check the spelling. The channel may not exist, or may be banned.")
             } else {
-                format!("Joining {}…", ch.name)
+                format!("Joining {short}…")
             };
             ui.centered_and_justified(|ui| {
                 ui.label(RichText::new(msg).color(p.muted));
@@ -1034,6 +1120,12 @@ impl App {
     fn draw_line(&mut self, ui: &mut Ui, line: &Line, im: &mut Images, channel: &str) {
         let p = self.pal;
         let fs = self.settings.font_size;
+        // in the combined tab, names open the card of the chat the message came from
+        let channel = line.from.as_deref().unwrap_or(channel);
+        let source = line.from.as_deref().map(|f| {
+            let plat = Platform::of(f);
+            util::Badge { glyph: plat.glyph(), color: plat.color(), title: format!("{} on {}", short_name(f), plat.name()) }
+        });
         let (fill, bar) = if line.mention {
             (p.mention, Some(p.mention_border))
         } else if line.hl {
@@ -1060,6 +1152,9 @@ impl App {
                             ui.label(RichText::new(time).color(p.muted).size((fs * 0.8).max(10.0)));
                             ui.add_space(7.0);
                         }
+                        if let Some(b) = &source {
+                            self.platform_mark(ui, b);
+                        }
                         if self.settings.badges && !compact {
                             for b in badges {
                                 self.badge(ui, b);
@@ -1082,7 +1177,13 @@ impl App {
                     });
                 }
                 LineKind::Notice { title, who, body } => {
-                    ui.add(Label::new(RichText::new(title).family(bold())).wrap());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                        if let Some(b) = &source {
+                            self.platform_mark(ui, b);
+                        }
+                        ui.add(Label::new(RichText::new(title).family(bold())).wrap());
+                    });
                     if let (Some((disp, login, col)), Some(body)) = (who, body) {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
@@ -1102,6 +1203,21 @@ impl App {
             let r = resp.response.rect;
             ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(3.0, r.height())), 0.0, c);
         }
+    }
+
+    /// The solid platform mark (T / ▶ / K) on messages in the combined tab.
+    fn platform_mark(&self, ui: &mut Ui, b: &util::Badge) {
+        let [r, g, bl] = b.color;
+        Frame::new()
+            .fill(Color32::from_rgb(r, g, bl).gamma_multiply(0.8))
+            .corner_radius(4)
+            .inner_margin(Margin::symmetric(4, 0))
+            .show(ui, |ui| {
+                ui.label(RichText::new(b.glyph).size(self.settings.font_size * 0.75).color(Color32::WHITE).family(bold()));
+            })
+            .response
+            .on_hover_text(&b.title);
+        ui.add_space(5.0);
     }
 
     fn badge(&self, ui: &mut Ui, b: &util::Badge) {
@@ -1246,8 +1362,14 @@ impl App {
                         if ui.add(Button::new(if is_hidden { "👁 Show again" } else { "🙈 Hide" }).fill(p.panel2)).on_hover_text("Stop seeing their messages").clicked() {
                             self.actions.push(Action::ToggleHide(login.clone()));
                         }
-                        if ui.add(Button::new("Twitch profile ↗").fill(p.panel2)).clicked() {
-                            platform::open_url(&format!("https://www.twitch.tv/{login}"));
+                        let plat = Platform::of(&chn);
+                        let url = match plat {
+                            Platform::YouTube => format!("https://www.youtube.com/@{login}"),
+                            Platform::Kick => format!("https://kick.com/{login}"),
+                            _ => format!("https://www.twitch.tv/{login}"),
+                        };
+                        if ui.add(Button::new(format!("{} profile ↗", plat.name())).fill(p.panel2)).clicked() {
+                            platform::open_url(&url);
                         }
                     });
                     ui.add_space(6.0);
@@ -1422,7 +1544,8 @@ impl App {
             if ui.checkbox(&mut self.settings.sound_softer, "Softer sounds in busy chats").changed() {
                 self.cfg_dirty = true;
             }
-            if let Some((name, chatters, rate, busyness)) = self.live.clone() {
+            if let Some((key, chatters, rate, busyness)) = self.live.clone() {
+                let name = short_name(&key);
                 let busy = match self.settings.sound_busy.as_str() {
                     "every" => Busy::Every,
                     "fewer" => Busy::Fewer,
@@ -1434,7 +1557,7 @@ impl App {
                     Some(n) => format!("at most {n} sounds a minute"),
                 };
                 let vol = if self.settings.sound_softer { (model::softness(busyness) * 100.0).round() as u32 } else { 100 };
-                let muted = self.settings.muted_channels.contains(&name);
+                let muted = self.settings.muted_channels.contains(&key);
                 let text = if muted {
                     format!("{name} is muted (right-click its tab to change).")
                 } else {
@@ -1585,7 +1708,7 @@ impl eframe::App for App {
         if !overlay {
             self.header(ctx, &sh);
             if self.add_open {
-                self.add_bar(ctx);
+                self.add_bar(ctx, &sh);
             }
             self.update_bar(ctx);
             if self.search_open && sh.active.is_some() {
@@ -1635,7 +1758,7 @@ impl eframe::App for App {
             self.sync_cfg(&mut sh);
         }
         let title = match &sh.active {
-            Some(a) => format!("{a} — Sniddl"),
+            Some(a) => format!("{} — Sniddl", short_name(a)),
             None => "Sniddl".to_string(),
         };
         drop(sh);
