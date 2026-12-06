@@ -23,6 +23,23 @@ pub enum State {
 
 pub type Shared = Arc<Mutex<State>>;
 
+/// True when this copy was installed from the Microsoft Store (it runs from an MSIX package).
+/// The Store keeps those copies up to date, and their exe sits in a read-only folder, so
+/// Sniddl's own updater stays off.
+pub fn from_store() -> bool {
+    static STORE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STORE.get_or_init(|| {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentPackageFullName(len: *mut u32, name: *mut u16) -> i32;
+        }
+        const APPMODEL_ERROR_NO_PACKAGE: i32 = 15700;
+        let mut len = 0u32;
+        // with no buffer it fails either way; the error says whether there is a package
+        unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) != APPMODEL_ERROR_NO_PACKAGE }
+    })
+}
+
 fn parse_ver(v: &str) -> (u32, u32, u32) {
     let mut it = v.trim_start_matches('v').split(|c: char| c == '.' || c == '-').map(|p| p.parse().unwrap_or(0));
     (it.next().unwrap_or(0), it.next().unwrap_or(0), it.next().unwrap_or(0))
@@ -144,6 +161,9 @@ pub fn cleanup_old() {
 
 /// Quietly check shortly after start-up, then every few hours.
 pub fn start_background_checks(st: Shared, ctx: egui::Context) {
+    if from_store() {
+        return;
+    }
     std::thread::Builder::new()
         .name("updates".into())
         .stack_size(256 * 1024)

@@ -59,6 +59,26 @@ This writes `dist\Sniddl-<version>-win64.exe` with the icon and version details 
 
 Running copies find the new release within a few hours, or right away via **Settings → Check for updates**. They look for a file named `Sniddl-<version>-win64.exe` on the latest release.
 
+## Microsoft Store
+
+`store/` holds the Store package's manifest and images, and `store/listing.md` has the text for the Store page. To build the package (needs the Windows SDK as well):
+
+```powershell
+.\tools\build-msix.ps1
+```
+
+This writes `dist\Sniddl-<version>-win64.msix` to upload in Partner Center; the Store signs it. Set the package identity in `tools\build-msix.ps1` to the values on the app's **Product identity** page first. Copies installed from the Store get their updates from the Store, so Sniddl's own updater stays off in them.
+
+### Installing a test package
+
+`.\tools\build-msix.ps1 -Sign` also signs the package with a test certificate and saves it as `dist\Sniddl-test.cer`. Windows installs the package only once that certificate is trusted, which takes an admin PowerShell:
+
+```powershell
+Import-Certificate -FilePath dist\Sniddl-test.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople
+```
+
+Then double-click the `.msix`. When you're done, uninstall Sniddl from Settings → Apps, and remove the certificate from `Cert:\LocalMachine\TrustedPeople`.
+
 ## Website
 
 The website is the `site/` folder: one plain `index.html` with its images, no build step. It's hosted on Cloudflare Pages as the project `sniddl`, in the Cloudflare account `c294bf702f59376ebe37bf520e9432b5`. To put changes live (needs Node and a Cloudflare login with access to that account, `npx wrangler login`):

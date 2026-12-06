@@ -1611,6 +1611,9 @@ impl App {
         section(ui, &p, "UPDATES");
         ui.horizontal(|ui| {
             ui.label(format!("Sniddl v{}", update::VERSION));
+            if update::from_store() {
+                return;
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let busy = matches!(*self.upd.lock().unwrap(), Upd::Checking | Upd::Downloading { .. });
                 if ui.add_enabled(!busy, Button::new("Check for updates")).clicked() {
@@ -1632,7 +1635,9 @@ impl App {
             Upd::Ready { version, .. } => format!("Version {version} is ready. Restart to finish."),
             Upd::Error { msg, .. } => msg.clone(),
         };
-        if !status.is_empty() {
+        if update::from_store() {
+            hint(ui, &p, "Updates come from the Microsoft Store.");
+        } else if !status.is_empty() {
             hint(ui, &p, &status);
         }
 
