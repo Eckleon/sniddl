@@ -89,10 +89,25 @@ footer a { color: var(--soft); }
 .titlebar .ctl { margin-left: auto; display: flex; gap: 18px; color: #8d93a1; font-size: 13px; }
 .tabbar { display: flex; align-items: center; gap: 4px; padding: 6px 8px; background: #161922; border-bottom: 1px solid #222734; overflow: hidden; }
 .tabbar .logo { width: 24px; height: 24px; margin-right: 4px; }
-.tab { display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px; border-radius: 6px; font-size: 13px; color: #8d93a1; white-space: nowrap; }
+.tab { display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px; border: 0; border-radius: 6px; background: none; font: 13px var(--font); color: #8d93a1; white-space: nowrap; cursor: pointer; }
+.tab:hover { background: rgba(255,255,255,.06); color: #c9ccd4; }
+.tab:focus-visible { outline: 2px solid #8b5cf6; outline-offset: 1px; }
 .tab.on { background: rgba(139,92,246,.18); color: #e8eaf0; box-shadow: inset 0 0 0 1px rgba(139,92,246,.55); }
-.mark { display: inline-grid; place-items: center; width: 17px; height: 16px; border-radius: 4px; font: 700 10px var(--font); color: #fff; flex: none; }
-.mark.t { background: var(--twitch); } .mark.y { background: var(--youtube); } .mark.k { background: var(--kick); color: #0b0d12; } .mark.a { background: #5b616e; }
+.mark { display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: 4px; font: 700 10px var(--font); color: #fff; flex: none; }
+img.mark { object-fit: contain; }
+.mark.a { background: #5b616e; }
+/* when the drawing is narrow, drop the viewer numbers (keep the red dot) so every tab still fits */
+.app { container-type: inline-size; }
+@container (max-width: 560px) {
+  .tab .live { font-size: 0; gap: 0; }
+  .tab { padding: 0 6px; gap: 5px; }
+}
+@container (max-width: 420px) {
+  .tabbar .logo { display: none; }
+  .tab .count { display: none; }
+}
+.tabhint { font-size: 11px; color: #8d93a1; text-align: center; padding: 5px 0 0; }
+.tabhint b { color: #c9b8ff; font-weight: 600; }
 .live { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: #8d93a1; }
 .live::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--live); }
 .count { background: #8b5cf6; color: #fff; font-size: 10.5px; padding: 0 6px; border-radius: 8px; line-height: 16px; }
@@ -113,7 +128,7 @@ footer a { color: var(--soft); }
 .ov .line { padding: 0; gap: 4px; text-shadow: 0 1px 2px rgba(0,0,0,.8); }
 .ov .line .msg { color: #fff; }
 .ov .time { display: none; }
-.ov .mark, .ov .badge { width: 12px; height: 11px; font-size: 7.5px; border-radius: 3px; }
+.ov .mark, .ov .badge { width: 11px; height: 11px; font-size: 7.5px; border-radius: 3px; }
 .ov .emo { font-size: 12px; }
 
 @media (max-width: 900px) {
@@ -125,7 +140,6 @@ footer a { color: var(--soft); }
   h1 { font-size: 40px; }
   .intro { padding-top: 16px; }
   .top a.hide-sm { display: none; }
-  .tabbar .tab:nth-child(n+4) { display: none; }
   .feed { height: 300px; }
 }
 </style>
@@ -151,19 +165,20 @@ footer a { color: var(--soft); }
   </div>
 
   <figure>
-    <div class="app" role="img" aria-label="The Sniddl window with three chats in one tab">
-      <div class="titlebar"><img src="/logo-64.png" alt="">All chats — Sniddl<span class="ctl"><span>—</span><span>▢</span><span>✕</span></span></div>
-      <div class="tabbar">
+    <div class="app" aria-label="A working drawing of the Sniddl window. Click the tabs to switch chats.">
+      <div class="titlebar"><img src="/logo-64.png" alt=""><span id="wintitle">All chats</span> — Sniddl<span class="ctl" aria-hidden="true"><span>—</span><span>▢</span><span>✕</span></span></div>
+      <div class="tabbar" role="tablist" aria-label="Chats">
         <img class="logo" src="/logo-64.png" alt="">
-        <span class="tab on"><span class="mark a">∑</span>All chats<span class="live" data-v="all">28K</span></span>
-        <span class="tab"><span class="mark t">T</span>novaplays<span class="live" data-v="t">21K</span><span class="count">42</span></span>
-        <span class="tab"><span class="mark k">K</span>rileyroams<span class="live" data-v="k">2.4K</span><span class="count">7</span></span>
-        <span class="tab"><span class="mark y">▶</span>@lofi_lounge<span class="live" data-v="y">4.9K</span></span>
+        <button class="tab on" role="tab" aria-selected="true" data-p="all" data-name="All chats"><span class="mark a">∑</span>All chats<span class="live">28K</span></button>
+        <button class="tab" role="tab" aria-selected="false" data-p="t" data-name="novaplays"><img class="mark" src="/twitch.png" alt="Twitch">novaplays<span class="live">21K</span><span class="count">42</span></button>
+        <button class="tab" role="tab" aria-selected="false" data-p="k" data-name="rileyroams"><img class="mark" src="/kick.png" alt="Kick">rileyroams<span class="live">2.4K</span><span class="count">7</span></button>
+        <button class="tab" role="tab" aria-selected="false" data-p="y" data-name="@lofi_lounge"><img class="mark" src="/youtube.png" alt="YouTube">@lofi_lounge<span class="live">4.9K</span></button>
       </div>
-      <div class="feed" id="feed"></div>
+      <div class="feed" id="feed" role="tabpanel" aria-live="off"></div>
       <div class="statusbar"><span>Connected</span><span>Read-only</span></div>
     </div>
-    <figcaption>Three chats in one tab. The channels and chatters here are made up.</figcaption>
+    <div class="tabhint"><b>Try it:</b> click a tab to see just that chat.</div>
+    <figcaption>Twitch, Kick and YouTube chat together in one tab, or each on its own. The channels and chatters here are made up.</figcaption>
   </figure>
 </div>
 
@@ -174,7 +189,7 @@ footer a { color: var(--soft); }
     <dl class="list">
       <div><dt>A tab for each channel</dt><dd>Type a Twitch name, or paste a YouTube or Kick link. Tabs show how many new messages you haven't seen, and go red when someone mentions you.</dd></div>
       <div><dt>Live or not</dt><dd>A red dot and the viewer count sit on each tab while that channel is streaming. Hover it for the stream title and how long they've been live.</dd></div>
-      <div><dt>All in one tab</dt><dd>Switch this on and every open chat goes into a single feed. Each line is marked T, ▶ or K so you know where it came from.</dd></div>
+      <div><dt>All in one tab</dt><dd>Switch this on and every open chat goes into a single feed. Each line starts with the Twitch, YouTube or Kick logo so you know where it came from.</dd></div>
       <div><dt>Emotes</dt><dd>Twitch, 7TV, BTTV and FFZ, plus YouTube and Kick's own. Hover one to see it bigger.</dd></div>
       <div><dt>Scroll up to pause</dt><dd>Chat stops moving while you read back. One click takes you back to the newest messages.</dd></div>
       <div><dt>Click a name</dt><dd>See what that person said recently, highlight them, or hide them.</dd></div>
@@ -266,11 +281,13 @@ footer a { color: var(--soft); }
 <script>
 (() => {
   // Made-up channels and chatters for the drawing of the app.
-  const P = { t: "T", y: "▶", k: "K" };
+  const LOGO = { t: "/twitch.png", y: "/youtube.png", k: "/kick.png" };
+  const NAME = { t: "Twitch", y: "YouTube", k: "Kick" };
   const people = [
     ["t", "pixelpanda", "#ff7ab6"], ["t", "GGnoRe", "#4fc3f7"], ["k", "kickback_kai", "#a3e635"], ["y", "@mellowmoth", "#f59e0b"],
     ["t", "zestyzebra", "#c084fc"], ["k", "turbo_tess", "#22d3ee"], ["y", "@quietquokka", "#fb7185"], ["t", "noodle_mode", "#facc15"],
-    ["k", "ollie_ollie", "#60a5fa"], ["y", "@sunny.side", "#34d399"], ["t", "crit_happens", "#f97316"], ["t", "LagWizard", "#38bdf8"]
+    ["k", "ollie_ollie", "#60a5fa"], ["y", "@sunny.side", "#34d399"], ["t", "crit_happens", "#f97316"], ["t", "LagWizard", "#38bdf8"],
+    ["k", "dash_dot", "#f472b6"], ["y", "@cozy.cat", "#a78bfa"]
   ];
   const lines = [
     "that clutch was insane", "W stream", "LETS GOOO", "chat is moving so fast lol", "first time here",
@@ -281,31 +298,85 @@ footer a { color: var(--soft); }
   const badges = [["🛡", "#16a34a"], ["⭐", "#7c3aed"], ["", ""], ["", ""], ["", ""], ["", ""]];
   const feed = document.getElementById("feed");
   const ov = document.getElementById("ov");
+  const title = document.getElementById("wintitle");
+  const tabs = [...document.querySelectorAll(".tabbar .tab")];
+  const MAX = 12;
   const pick = a => a[Math.floor(Math.random() * a.length)];
   const now = () => new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-  function line(extra) {
+
+  // every message, so switching tabs can show that chat's recent ones
+  const history = [];
+  let current = "all";
+
+  function make(extra) {
     const [plat, who, color] = pick(people);
     const [b, bc] = pick(badges);
+    const msg = extra === " mention" ? "@you are you watching this too?" : extra === " hl" ? "speedrun next week?" : pick(lines);
+    return { plat, who, color, b, bc, msg, extra: extra || "", time: now() };
+  }
+  // like the app: the platform logo only shows in the All chats tab
+  function render(m, mark) {
     const el = document.createElement("div");
-    el.className = "line" + (extra || "");
-    const msg = extra === " mention" ? "@you are you on kick too?" : extra === " hl" ? "speedrun next week?" : pick(lines);
-    el.innerHTML = `<span class="time">${now()}</span><span class="mark ${plat}">${P[plat]}</span>` +
-      (b ? `<span class="badge" style="background:${bc}">${b}</span>` : "") +
-      `<span class="who" style="color:${color}">${who}</span><span class="msg">${msg}</span>`;
+    el.className = "line" + m.extra;
+    el.innerHTML = `<span class="time">${m.time}</span>` +
+      (mark ? `<img class="mark" src="${LOGO[m.plat]}" alt="${NAME[m.plat]}">` : "") +
+      (m.b ? `<span class="badge" style="background:${m.bc}">${m.b}</span>` : "") +
+      `<span class="who" style="color:${m.color}">${m.who}</span><span class="msg">${m.msg}</span>`;
     return el;
   }
-  function push(box, max, extra) {
-    box.appendChild(line(extra));
+  function trim(box, max) {
     const rows = box.querySelectorAll(".line");
-    if (rows.length > max) rows[0].remove();
+    for (let i = 0; i < rows.length - max; i++) rows[i].remove();
   }
-  for (let i = 0; i < 11; i++) push(feed, 12);
-  push(feed, 12, " hl");
-  for (let i = 0; i < 5; i++) push(ov, 5);
+  function setCount(tab, n) {
+    let c = tab.querySelector(".count");
+    if (!n) { if (c) c.remove(); return; }
+    if (!c) { c = document.createElement("span"); c.className = "count"; tab.appendChild(c); }
+    c.textContent = n > 99 ? "99+" : n;
+  }
+  const unread = new Map(tabs.map(t => [t, +(t.querySelector(".count")?.textContent || 0)]));
+  function add(extra) {
+    const m = make(extra);
+    history.push(m);
+    if (history.length > 200) history.shift();
+    if (current === "all" || current === m.plat) {
+      feed.appendChild(render(m, current === "all"));
+      trim(feed, MAX);
+    }
+    for (const t of tabs) {
+      const p = t.dataset.p;
+      if (p !== current && (p === "all" || p === m.plat)) {
+        unread.set(t, unread.get(t) + 1);
+        setCount(t, unread.get(t));
+      }
+    }
+  }
+  function show(tab) {
+    current = tab.dataset.p;
+    for (const t of tabs) {
+      t.classList.toggle("on", t === tab);
+      t.setAttribute("aria-selected", t === tab);
+    }
+    unread.set(tab, 0);
+    setCount(tab, 0);
+    title.textContent = tab.dataset.name;
+    feed.replaceChildren(...history.filter(m => current === "all" || m.plat === current).slice(-MAX).map(m => render(m, current === "all")));
+  }
+  tabs.forEach(t => t.addEventListener("click", () => show(t)));
+
+  // fill each chat's history before showing anything
+  const keep = new Map(unread);
+  for (let i = 0; i < 60; i++) add();
+  add(" hl");
+  for (const [t, n] of keep) { unread.set(t, n); setCount(t, n); }
+
+  for (let i = 0; i < 5; i++) {
+    ov.appendChild(render(make(), true));
+  }
   if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
   let n = 0;
-  setInterval(() => push(feed, 12, ++n % 19 === 0 ? " mention" : n % 13 === 0 ? " hl" : ""), 1300);
-  setInterval(() => push(ov, 5), 2000);
+  setInterval(() => add(++n % 19 === 0 ? " mention" : n % 13 === 0 ? " hl" : ""), 1300);
+  setInterval(() => { ov.appendChild(render(make(), true)); trim(ov, 5); }, 2000);
 })();
 </script>
 </body>
