@@ -154,6 +154,10 @@ pub struct App {
     // YouTube and Kick chats each have a reader thread; setting the flag stops it
     readers: std::collections::HashMap<String, Arc<AtomicBool>>,
     add_platform: Platform,
+    // custom alert sounds: the ones added so far, an import running on its own thread, and its outcome
+    custom_sounds: Vec<(String, String)>,
+    sound_import: Option<Arc<Mutex<Option<Result<String, String>>>>>,
+    sound_msg: Option<(String, bool)>, // text, is an error
 }
 
 const BOLD: &str = "bold";
@@ -173,6 +177,7 @@ impl App {
         net::spawn_workers(4, jobs_rx, shared.clone(), images.clone(), ctx.clone());
         let _ = jobs.send(Job::GlobalEmotes);
         let irc = crate::irc::spawn(shared.clone(), ctx.clone());
+        crate::live::spawn_twitch_status(shared.clone(), ctx.clone());
 
         let (px, w, h) = crate::logo_rgba();
         let logo = ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px), TextureOptions::LINEAR);
@@ -202,7 +207,8 @@ impl App {
             cfg_dirty: true,
             need_rehl: false,
             need_hidden: false,
-            drawer: false,
+            // debug builds can start with settings open, for testing (SNIDDL_OPEN_SETTINGS)
+            drawer: cfg!(debug_assertions) && std::env::var_os("SNIDDL_OPEN_SETTINGS").is_some(),
             add_open: false,
             add_text: String::new(),
             add_err: false,
@@ -229,6 +235,9 @@ impl App {
             live: None,
             readers: Default::default(),
             add_platform: Platform::Twitch,
+            custom_sounds: sound::custom(),
+            sound_import: None,
+            sound_msg: None,
         };
         let mut sh = shared.lock().unwrap();
         app.sync_cfg(&mut sh);
@@ -427,7 +436,7 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(3100).saturating_sub(self.mode_changed.elapsed()));
         }
         if !self.locked && (hovered || fresh) {
-            let tabs: Vec<(String, u32, bool)> = sh.channels.iter().map(|c| (c.name.clone(), c.unread, c.mention)).collect();
+            let tabs: Vec<(String, u32, bool, Option<model::LiveInfo>)> = sh.channels.iter().map(|c| (c.name.clone(), c.unread, c.mention, tab_live(sh, &c.name, c.live.as_ref()))).collect();
             let active = sh.active.clone();
             Area::new(Id::new("ov-bar")).order(Order::Foreground).fixed_pos(screen.min + vec2(4.0, 4.0)).show(ctx, |ui| {
                 Frame::new().fill(p.panel.gamma_multiply(0.94)).corner_radius(9).inner_margin(Margin::symmetric(6, 4)).show(ui, |ui| {
@@ -450,11 +459,12 @@ impl App {
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 3.0;
-                                        for (name, unread, mention) in &tabs {
+                                        for (name, unread, mention, live) in &tabs {
                                             let on = active.as_deref() == Some(name.as_str());
                                             let g = Platform::of(name).glyph();
                                             let short = short_name(name);
-                                            let label = if *unread > 0 && !on { format!("{g} {short} · {}", unread.min(&99)) } else { format!("{g} {short}") };
+                                            let dot = if live.as_ref().map_or(false, |l| l.live) { " 🔴" } else { "" };
+                                            let label = if *unread > 0 && !on { format!("{g} {short}{dot} · {}", unread.min(&99)) } else { format!("{g} {short}{dot}") };
                                             let col = if *mention && !on { p.mention_border } else { p.text };
                                             let b = Button::new(RichText::new(label).size(12.5).color(col)).selected(on).min_size(vec2(0.0, 22.0));
                                             if ui.add(b).clicked() {
@@ -619,7 +629,7 @@ impl App {
 
     fn header(&mut self, ctx: &Context, sh: &Shared) {
         let p = self.pal;
-        let tabs: Vec<(String, u32, bool)> = sh.channels.iter().map(|c| (c.name.clone(), c.unread, c.mention)).collect();
+        let tabs: Vec<(String, u32, bool, Option<model::LiveInfo>)> = sh.channels.iter().map(|c| (c.name.clone(), c.unread, c.mention, tab_live(sh, &c.name, c.live.as_ref()))).collect();
         let active = sh.active.clone();
         TopBottomPanel::top("header")
             .frame(Frame::new().fill(p.panel).inner_margin(Margin::symmetric(8, 6)))
@@ -639,8 +649,8 @@ impl App {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
-                                    for (name, unread, mention) in &tabs {
-                                        self.tab(ui, name, *unread, *mention, active.as_deref() == Some(name.as_str()));
+                                    for (name, unread, mention, live) in &tabs {
+                                        self.tab(ui, name, *unread, *mention, active.as_deref() == Some(name.as_str()), live.as_ref());
                                     }
                                 });
                             });
@@ -703,7 +713,7 @@ impl App {
         }
     }
 
-    fn tab(&mut self, ui: &mut Ui, name: &str, unread: u32, mention: bool, active: bool) {
+    fn tab(&mut self, ui: &mut Ui, name: &str, unread: u32, mention: bool, active: bool, live: Option<&model::LiveInfo>) {
         let p = self.pal;
         let silent = self.settings.muted_channels.iter().any(|m| m == name);
         let plat = Platform::of(name);
@@ -716,7 +726,11 @@ impl App {
         // a small platform mark before the name, so "xqc" on Twitch and on Kick can be told apart
         let pg = ui.painter().layout_no_wrap(plat.glyph().to_string(), FontId::proportional(10.0), Color32::WHITE);
         let pw = pg.size().x.max(8.0) + 8.0;
-        let w = 8.0 + pw + 5.0 + g.size().x + cw + 6.0 + 16.0 + 4.0;
+        // live: a red dot and how many are watching
+        let on_air = live.filter(|l| l.live);
+        let vg = on_air.map(|l| ui.painter().layout_no_wrap(l.viewers.map(compact).unwrap_or_default(), FontId::proportional(11.0), p.muted));
+        let lw = vg.as_ref().map_or(0.0, |g| 7.0 + if g.size().x > 0.0 { 3.0 + g.size().x } else { 0.0 } + 6.0);
+        let w = 8.0 + pw + 5.0 + g.size().x + 6.0 + lw + cw + 16.0 + 4.0;
         let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
         let x_rect = Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), vec2(18.0, 18.0));
         let x_resp = ui.interact(x_rect, Id::new(("tab-x", name)), Sense::click());
@@ -734,13 +748,30 @@ impl App {
         }
         let [pr, pgc, pb] = plat.color();
         let mark = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 8.0), vec2(pw, 16.0));
-        painter.rect_filled(mark, 4.0, Color32::from_rgb(pr, pgc, pb).gamma_multiply(if active { 0.9 } else { 0.6 }));
+        let offline = live.map_or(false, |l| !l.live) && plat != Platform::All;
+        let strength = match (active, offline) {
+            (_, true) => 0.3,
+            (true, false) => 0.9,
+            (false, false) => 0.6,
+        };
+        painter.rect_filled(mark, 4.0, Color32::from_rgb(pr, pgc, pb).gamma_multiply(strength));
         painter.galley(pos2(mark.center().x - pg.size().x / 2.0, mark.center().y - pg.size().y / 2.0), pg, Color32::WHITE);
         let ty = rect.center().y - g.size().y / 2.0;
         let mut x = mark.right() + 5.0;
         let gw = g.size().x;
         painter.galley(pos2(x, ty), g, p.text);
         x += gw + 6.0;
+        if let Some(vg) = vg {
+            painter.circle_filled(pos2(x + 3.5, rect.center().y), 3.5, rgb(0xef4444));
+            x += 7.0;
+            if vg.size().x > 0.0 {
+                x += 3.0;
+                let vw = vg.size().x;
+                painter.galley(pos2(x, rect.center().y - vg.size().y / 2.0), vg, p.muted);
+                x += vw;
+            }
+            x += 6.0;
+        }
         if let Some(cg) = cg {
             let pill = Rect::from_min_size(pos2(x, rect.center().y - 8.0), vec2(cg.size().x.max(8.0) + 10.0, 16.0));
             painter.rect_filled(pill, 8.0, if mention { p.mention_border } else { p.accent });
@@ -759,11 +790,35 @@ impl App {
         } else if resp.clicked() {
             self.actions.push(Action::Select(name.to_string()));
         }
-        let tip = if plat == Platform::All {
-            "Every open chat in one place — middle-click to close, right-click for sound".to_string()
+        let mut tip = if plat == Platform::All {
+            "Every open chat in one place".to_string()
         } else {
-            format!("{short} on {} — middle-click to close, right-click for sound", plat.name())
+            format!("{short} on {}", plat.name())
         };
+        match live {
+            Some(l) if plat == Platform::All => {
+                if !l.title.is_empty() {
+                    tip.push_str(&format!("\n{}", l.title));
+                }
+            }
+            Some(l) if l.live => {
+                let mut s = String::from("\n🔴 Live");
+                if let Some(v) = l.viewers {
+                    s.push_str(&format!(" · {} watching", grouped(v)));
+                }
+                if let Some(since) = l.since {
+                    s.push_str(&format!(" · for {}", how_long(since)));
+                }
+                tip.push_str(&s);
+                if !l.title.is_empty() {
+                    let t: String = if l.title.chars().count() > 90 { l.title.chars().take(89).chain(['…']).collect() } else { l.title.clone() };
+                    tip.push_str(&format!("\n{t}"));
+                }
+            }
+            Some(_) => tip.push_str("\nOffline"),
+            None => {}
+        }
+        tip.push_str("\nMiddle-click to close, right-click for sound");
         resp.on_hover_text(tip).context_menu(|ui| {
             let text = if silent { "🔔  Play sounds for this channel" } else { "🔕  Mute sounds for this channel" };
             if ui.button(text).clicked() {
@@ -1430,6 +1485,89 @@ impl App {
         });
     }
 
+    /// The sounds people added themselves, and the button to add one.
+    fn custom_sounds_ui(&mut self, ui: &mut Ui, p: &Pal) {
+        // an import finished on its thread
+        let done = self.sound_import.as_ref().and_then(|slot| slot.lock().unwrap().take());
+        if let Some(result) = done {
+            self.sound_import = None;
+            self.custom_sounds = sound::custom();
+            match result {
+                Ok(id) => {
+                    let name = self.custom_sounds.iter().find(|(i, _)| *i == id).map(|(_, n)| n.clone()).unwrap_or_default();
+                    self.settings.sound = id.clone();
+                    self.cfg_dirty = true;
+                    sound::play(&id, self.settings.volume);
+                    self.sound_msg = Some((format!("Added “{name}” and picked it."), false));
+                }
+                Err(e) => self.sound_msg = Some((e, true)),
+            }
+        }
+
+        let mut remove = None;
+        if !self.custom_sounds.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for (id, name) in &self.custom_sounds {
+                    let on = self.settings.sound == *id;
+                    let short: String = if name.chars().count() > 18 { name.chars().take(17).chain(['…']).collect() } else { name.clone() };
+                    let b = Button::new(format!("{short}  ▶")).selected(on).min_size(vec2(92.0, 28.0));
+                    let r = ui.add(b).on_hover_text(format!("Use your sound “{name}” (plays a preview). Right-click to remove it."));
+                    if r.clicked() {
+                        self.settings.sound = id.clone();
+                        self.cfg_dirty = true;
+                        sound::play(id, self.settings.volume);
+                    }
+                    r.context_menu(|ui| {
+                        if ui.button("Remove this sound").clicked() {
+                            remove = Some(id.clone());
+                            ui.close_menu();
+                        }
+                    });
+                }
+            });
+        }
+        if let Some(id) = remove {
+            sound::remove(&id);
+            self.custom_sounds = sound::custom();
+            if self.settings.sound == id {
+                self.settings.sound = "chime".into();
+                self.cfg_dirty = true;
+            }
+            self.sound_msg = Some(("Removed it.".into(), false));
+        }
+
+        ui.horizontal(|ui| {
+            let busy = self.sound_import.is_some();
+            let label = if busy { "Adding…" } else { "+ Add your own sound…" };
+            let r = ui
+                .add_enabled(!busy, Button::new(label).min_size(vec2(0.0, 28.0)))
+                .on_hover_text(format!("Pick an mp3, mp4, m4a, wav, ogg or flac. Long files are cut to the first {} seconds.", sound::MAX_SECS as u32));
+            if r.clicked() {
+                let slot = Arc::new(Mutex::new(None));
+                self.sound_import = Some(slot.clone());
+                self.sound_msg = None;
+                let ctx = self.ctx.clone();
+                let _ = std::thread::Builder::new().name("sound-import".into()).spawn(move || {
+                    let result = match platform::pick_sound_file(sound::EXTS) {
+                        Some(path) => sound::import(&path),
+                        None => Err(String::new()), // cancelled: say nothing
+                    };
+                    *slot.lock().unwrap() = Some(result);
+                    ctx.request_repaint();
+                });
+            }
+            if busy {
+                ui.spinner();
+            }
+        });
+        if let Some((text, err)) = &self.sound_msg {
+            if !text.is_empty() {
+                let color = if *err { rgb(0xef4444) } else { p.muted };
+                ui.label(RichText::new(text).small().color(color));
+            }
+        }
+    }
+
     fn settings_body(&mut self, ui: &mut Ui) {
         let p = self.pal;
         let ctx = ui.ctx().clone();
@@ -1586,6 +1724,7 @@ impl App {
                 }
             }
         });
+        self.custom_sounds_ui(ui, &p);
         row(ui, "Volume", |ui| {
             let mut v = (self.settings.volume * 100.0).round();
             let r = ui.add(Slider::new(&mut v, 0.0..=100.0).show_value(false));
@@ -1894,5 +2033,54 @@ fn chips(ui: &mut Ui, p: &Pal, list: &mut Vec<String>) -> bool {
             true
         }
         None => false,
+    }
+}
+
+/// What a tab shows about being live. The All chats tab adds up its channels.
+fn tab_live(sh: &Shared, name: &str, own: Option<&model::LiveInfo>) -> Option<model::LiveInfo> {
+    if name != ALL_KEY {
+        return own.cloned();
+    }
+    let others: Vec<&model::Channel> = sh.channels.iter().filter(|c| c.name != ALL_KEY).collect();
+    let on: Vec<(&str, Option<u64>)> = others.iter().filter_map(|c| c.live.as_ref().filter(|l| l.live).map(|l| (c.name.as_str(), l.viewers))).collect();
+    if on.is_empty() {
+        return None;
+    }
+    let total: u64 = on.iter().filter_map(|(_, v)| *v).sum();
+    let list: Vec<String> = on.iter().map(|(n, v)| format!("{} {}{}", Platform::of(n).glyph(), short_name(n), v.map(|v| format!(" ({})", compact(v))).unwrap_or_default())).collect();
+    let title = format!("🔴 {} of {} live · {} watching in all\n{}", on.len(), others.len(), grouped(total), list.join("\n"));
+    Some(model::LiveInfo { live: true, viewers: Some(total), title, since: None })
+}
+
+/// 842, 1.2K, 12K, 1.3M
+fn compact(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=9_999 => format!("{:.1}K", n as f64 / 1_000.0).replace(".0K", "K"),
+        10_000..=999_999 => format!("{}K", n / 1_000),
+        _ => format!("{:.1}M", n as f64 / 1_000_000.0).replace(".0M", "M"),
+    }
+}
+
+/// 12,345
+fn grouped(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// How long since a Unix time, like "3h 12m" or "45m".
+fn how_long(since: i64) -> String {
+    let m = ((chrono::Utc::now().timestamp() - since).max(0) / 60) as u64;
+    match (m / 60, m % 60) {
+        (0, m) => format!("{m}m"),
+        (h, m) if h < 24 => format!("{h}h {m}m"),
+        (h, _) => format!("{}d {}h", h / 24, h % 24),
     }
 }

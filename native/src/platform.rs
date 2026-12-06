@@ -102,6 +102,30 @@ pub fn open_url(url: &str) {
     }
 }
 
+/// Windows' Open dialog for picking a sound (or a video to take the sound from). Blocks until it closes,
+/// so call it from its own thread.
+pub fn pick_sound_file(exts: &[&str]) -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW};
+    let pattern = exts.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";");
+    // pairs of (label, pattern), each ending in a nul, and an extra nul at the very end
+    let filter: Vec<u16> = format!("Sounds and videos\0{pattern}\0All files\0*.*\0\0").encode_utf16().collect();
+    let title = wide("Pick a sound for Sniddl");
+    let mut buf = vec![0u16; 4096];
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+        return None; // cancelled
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+}
+
 pub fn point_on_screen(x: f32, y: f32) -> bool {
     unsafe { !MonitorFromPoint(POINT { x: x as i32 + 40, y: y as i32 + 10 }, MONITOR_DEFAULTTONULL).is_null() }
 }

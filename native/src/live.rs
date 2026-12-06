@@ -4,7 +4,7 @@
 //!
 //! These are the sites' own web connections, not official APIs, so they can change without
 //! notice. Everything here fails softly: a note in the chat, then another try later.
-use crate::model::{ChatIn, Emote, Seg, Shared};
+use crate::model::{ChatIn, Emote, LiveInfo, Platform, Seg, Shared};
 use crate::util::{self, Badge};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -97,7 +97,7 @@ impl Reader {
         let mut ids: HashMap<String, String> = HashMap::new(); // YouTube channel id -> login, for bans
         while !self.stopped() {
             let video = if let Some(v) = what.strip_prefix("v:") {
-                Ok(Some(v.to_string()))
+                Ok(Some((v.to_string(), LiveInfo { live: true, ..Default::default() })))
             } else {
                 let url = match what.strip_prefix("c:") {
                     Some(c) => format!("https://www.youtube.com/channel/{c}/live"),
@@ -106,11 +106,18 @@ impl Reader {
                 yt_live_video(&url)
             };
             let video = match video {
-                Ok(Some(v)) => v,
+                Ok(Some((v, info))) => {
+                    let key = self.key.clone();
+                    self.with(|sh| sh.set_live(&key, info));
+                    v
+                }
                 Ok(None) => {
                     note_once(self, format!("{shown} isn't live on YouTube right now. Sniddl checks again every 2 minutes."));
                     let key = self.key.clone();
-                    self.with(|sh| sh.set_joined(&key, true));
+                    self.with(|sh| {
+                        sh.set_joined(&key, true);
+                        sh.set_live(&key, LiveInfo::default());
+                    });
                     if self.wait(Duration::from_secs(120)) {
                         return;
                     }
@@ -144,9 +151,28 @@ impl Reader {
             note_once(self, format!("Connected to {shown}'s YouTube chat."));
             let mut first = true;
             let mut fails = 0;
+            let mut status_at = Instant::now();
             loop {
                 if self.stopped() {
                     return;
+                }
+                // viewer count and title, about once a minute (the /live page gave the first ones)
+                if status_at.elapsed() >= Duration::from_secs(60) || (first && what.starts_with("v:")) {
+                    status_at = Instant::now();
+                    if let Some((viewers, title, live)) = yt_status(&video, &version) {
+                        let key = self.key.clone();
+                        self.with(|sh| {
+                            let mut info = sh.idx(&key).and_then(|i| sh.channels[i].live.clone()).unwrap_or_default();
+                            info.live = live;
+                            if viewers.is_some() {
+                                info.viewers = viewers;
+                            }
+                            if let Some(t) = title {
+                                info.title = t;
+                            }
+                            sh.set_live(&key, info);
+                        });
+                    }
                 }
                 let resp = agent()
                     .post("https://www.youtube.com/youtubei/v1/live_chat/get_live_chat?prettyPrint=false")
@@ -187,6 +213,8 @@ impl Reader {
                     .find_map(|k| c[*k]["continuation"].as_str().map(|s| (s.to_string(), c[*k]["timeoutMs"].as_u64(), *k)));
                 let Some((n, timeout, kind)) = next else {
                     note_once(self, format!("{shown}'s YouTube stream ended."));
+                    let key = self.key.clone();
+                    self.with(|sh| sh.set_live(&key, LiveInfo::default()));
                     if self.wait(Duration::from_secs(60)) {
                         return;
                     }
@@ -220,8 +248,7 @@ impl Reader {
         };
         let mut backoff = Duration::from_secs(2);
         while !self.stopped() {
-            let info = agent().get(&format!("https://kick.com/api/v2/channels/{slug}")).set("User-Agent", KICK_UA).set("Accept", "application/json").call();
-            let info: Value = match info {
+            let info: Value = match kick_channel(&slug) {
                 Ok(r) => match r.into_json() {
                     Ok(v) => v,
                     Err(e) => {
@@ -254,7 +281,10 @@ impl Reader {
                 continue;
             };
             let name = info["user"]["username"].as_str().unwrap_or(&slug).to_string();
-            let live = !info["livestream"].is_null();
+            let status = kick_live(&info);
+            let live = status.live;
+            let key = self.key.clone();
+            self.with(|sh| sh.set_live(&key, status));
             let (app_key, cluster) = kick_pusher(channel_id);
             let url = format!("wss://ws-{cluster}.pusher.com/app/{app_key}?protocol=7&client=js&version=8.4.0&flash=false");
             let mut req = match url.into_client_request() {
@@ -286,10 +316,20 @@ impl Reader {
             let mut said = false;
             let mut last_rx = Instant::now();
             let mut pinged = false;
+            let mut status_at = Instant::now();
             loop {
                 if self.stopped() {
                     let _ = ws.close(None);
                     return;
+                }
+                // live, viewers and title, about once a minute
+                if status_at.elapsed() >= Duration::from_secs(60) {
+                    status_at = Instant::now();
+                    if let Ok(v) = kick_channel(&slug).map_err(|_| ()).and_then(|r| r.into_json::<Value>().map_err(|_| ())) {
+                        let key = self.key.clone();
+                        let status = kick_live(&v);
+                        self.with(|sh| sh.set_live(&key, status));
+                    }
                 }
                 match ws.read() {
                     Ok(Message::Text(t)) => {
@@ -343,6 +383,83 @@ impl Reader {
     }
 }
 
+// ---------------- Twitch live status ----------------
+
+/// Twitch's own web player key; twitch.tv sends it with every page view.
+const TWITCH_WEB_CLIENT: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
+
+/// One thread checks every open Twitch channel: new tabs right away, then all of them about once a minute.
+/// (Twitch chat itself doesn't say whether a channel is live or how many are watching.)
+pub fn spawn_twitch_status(shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
+    let _ = std::thread::Builder::new().name("twitch-status".into()).spawn(move || {
+        let mut last: Option<Instant> = None;
+        let mut quiet_until = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let (keys, unknown) = {
+                let sh = shared.lock().unwrap();
+                let twitch = sh.channels.iter().filter(|c| Platform::of(&c.name) == Platform::Twitch);
+                let keys: Vec<String> = twitch.clone().map(|c| c.name.clone()).collect();
+                (keys, twitch.into_iter().any(|c| c.live.is_none()))
+            };
+            let due = last.map_or(true, |t| t.elapsed() >= Duration::from_secs(60));
+            if keys.is_empty() || Instant::now() < quiet_until || !(unknown || due) {
+                continue;
+            }
+            last = Some(Instant::now());
+            for chunk in keys.chunks(30) {
+                match twitch_status(chunk) {
+                    Some(got) => {
+                        let mut sh = shared.lock().unwrap();
+                        for (k, info) in got {
+                            sh.set_live(&k, info);
+                        }
+                        drop(sh);
+                        ctx.request_repaint();
+                    }
+                    // Twitch didn't answer: don't keep asking every two seconds
+                    None => quiet_until = Instant::now() + Duration::from_secs(30),
+                }
+            }
+        }
+    });
+}
+
+fn twitch_status(keys: &[String]) -> Option<Vec<(String, LiveInfo)>> {
+    let mut q = String::from("query {");
+    for (i, k) in keys.iter().enumerate() {
+        let login: String = k.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        q.push_str(&format!(" c{i}: user(login: \"{login}\") {{ stream {{ viewersCount title createdAt }} }}"));
+    }
+    q.push_str(" }");
+    let v: Value = agent()
+        .post("https://gql.twitch.tv/gql")
+        .set("Client-Id", TWITCH_WEB_CLIENT)
+        .send_json(json!({ "query": q }))
+        .ok()?
+        .into_json()
+        .ok()?;
+    let data = v.get("data")?;
+    Some(
+        keys.iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let s = &data[format!("c{i}")]["stream"];
+                let info = if s.is_object() {
+                    LiveInfo {
+                        live: true,
+                        viewers: s["viewersCount"].as_u64(),
+                        title: s["title"].as_str().unwrap_or("").trim().to_string(),
+                        since: s["createdAt"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|d| d.timestamp()),
+                    }
+                } else {
+                    LiveInfo::default() // offline, or no such channel
+                };
+                (k.clone(), info)
+            })
+            .collect(),
+    )
+}
 // ---------------- YouTube details ----------------
 
 fn yt_get(url: &str) -> Result<String, String> {
@@ -356,8 +473,8 @@ fn yt_get(url: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
-/// The video that's live on a channel's /live page, if any.
-fn yt_live_video(url: &str) -> Result<Option<String>, String> {
+/// The video that's live on a channel's /live page, if any, with its title, start time and viewers.
+fn yt_live_video(url: &str) -> Result<Option<(String, LiveInfo)>, String> {
     let html = yt_get(url)?;
     if !html.contains("\"isLiveNow\":true") {
         return Ok(None);
@@ -365,7 +482,55 @@ fn yt_live_video(url: &str) -> Result<Option<String>, String> {
     let Some(i) = html.find("<link rel=\"canonical\" href=\"https://www.youtube.com/watch?v=") else { return Ok(None) };
     let rest = &html[i + "<link rel=\"canonical\" href=\"https://www.youtube.com/watch?v=".len()..];
     let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
-    Ok((id.len() == 11).then_some(id))
+    if id.len() != 11 {
+        return Ok(None);
+    }
+    let info = LiveInfo {
+        live: true,
+        viewers: quoted_after(&html, "\"originalViewCount\":\"").and_then(|v| v.parse().ok()),
+        title: quoted_after(&html, "<meta property=\"og:title\" content=\"").map(html_text).unwrap_or_default(),
+        since: quoted_after(&html, "\"startTimestamp\":\"").and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.timestamp()),
+    };
+    Ok(Some((id, info)))
+}
+
+/// Viewers, title and whether it's still live, as YouTube's player refreshes them.
+fn yt_status(video: &str, version: &str) -> Option<(Option<u64>, Option<String>, bool)> {
+    let v: Value = agent()
+        .post("https://www.youtube.com/youtubei/v1/updated_metadata?prettyPrint=false")
+        .set("Origin", "https://www.youtube.com")
+        .send_json(json!({"context": {"client": {"clientName": "WEB", "clientVersion": version, "hl": "en"}}, "videoId": video}))
+        .ok()?
+        .into_json()
+        .ok()?;
+    let mut viewers = None;
+    let mut title = None;
+    let mut live = true;
+    for a in v["actions"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        let r = &a["updateViewershipAction"]["viewCount"]["videoViewCountRenderer"];
+        if !r.is_null() {
+            viewers = r["originalViewCount"].as_str().and_then(|s| s.parse().ok()).or_else(|| {
+                let s = r["viewCount"]["simpleText"].as_str()?;
+                s.chars().filter(char::is_ascii_digit).collect::<String>().parse().ok()
+            });
+            if let Some(l) = r["isLive"].as_bool() {
+                live = l;
+            }
+        }
+        let t = &a["updateTitleAction"]["title"];
+        if !t.is_null() {
+            let s = runs_text(t);
+            if !s.is_empty() {
+                title = Some(s);
+            }
+        }
+    }
+    Some((viewers, title, live))
+}
+
+/// The few HTML escapes YouTube uses in page titles.
+fn html_text(s: &str) -> String {
+    s.replace("&quot;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
 
 fn quoted_after<'a>(s: &'a str, marker: &str) -> Option<&'a str> {
@@ -506,6 +671,23 @@ fn yt_action(sh: &mut Shared, key: &str, a: &Value, quiet: bool, ids: &mut HashM
 }
 
 // ---------------- Kick details ----------------
+
+fn kick_channel(slug: &str) -> Result<ureq::Response, ureq::Error> {
+    agent().get(&format!("https://kick.com/api/v2/channels/{slug}")).set("User-Agent", KICK_UA).set("Accept", "application/json").call()
+}
+
+/// Live status from Kick's channel info. Kick gives times as "2026-12-06 01:34:29", in UTC.
+fn kick_live(info: &Value) -> LiveInfo {
+    let s = &info["livestream"];
+    if s.is_null() || s["is_live"].as_bool() == Some(false) {
+        return LiveInfo::default();
+    }
+    let since = ["start_time", "created_at"].iter().find_map(|k| {
+        let t = s[*k].as_str()?;
+        chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S").ok().map(|d| d.and_utc().timestamp())
+    });
+    LiveInfo { live: true, viewers: s["viewer_count"].as_u64(), title: s["session_title"].as_str().unwrap_or("").trim().to_string(), since }
+}
 
 /// Kick's chat server and key. Kick hands these out on request; if that fails, use the last known ones.
 fn kick_pusher(channel_id: u64) -> (String, String) {

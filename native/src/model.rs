@@ -163,8 +163,18 @@ pub struct UserInfo {
     pub last_seen: Instant,
 }
 
+/// Whether a channel is streaming, from the platform's own site. Refreshed about once a minute.
+#[derive(Clone, Default, PartialEq)]
+pub struct LiveInfo {
+    pub live: bool,
+    pub viewers: Option<u64>,
+    pub title: String,
+    pub since: Option<i64>, // when the stream started, in Unix seconds
+}
+
 pub struct Channel {
     pub name: String,
+    pub live: Option<LiveInfo>, // None until the first check
     pub lines: VecDeque<Line>,
     pub emotes: HashMap<String, EmoteDef>,
     pub users: HashMap<String, UserInfo>,
@@ -190,6 +200,7 @@ impl Channel {
     fn new(name: String) -> Self {
         Self {
             name,
+            live: None,
             lines: VecDeque::new(),
             emotes: HashMap::new(),
             users: HashMap::new(),
@@ -556,6 +567,12 @@ impl Shared {
     pub fn add_sys_key(&mut self, key: &str, text: String) {
         if let Some(i) = self.idx(key) {
             self.add_sys(i, text);
+        }
+    }
+
+    pub fn set_live(&mut self, key: &str, info: LiveInfo) {
+        if let Some(i) = self.idx(key) {
+            self.channels[i].live = Some(info);
         }
     }
 

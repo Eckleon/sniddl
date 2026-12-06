@@ -74,6 +74,11 @@ fn dir() -> PathBuf {
     std::env::var_os("SNIDDL_DATA_DIR").map(PathBuf::from).unwrap_or_else(electron_dir)
 }
 
+/// Custom alert sounds, converted to .wav when they're added.
+pub fn sounds_dir() -> PathBuf {
+    dir().join("sounds")
+}
+
 fn file() -> PathBuf {
     dir().join("sniddl-native.json")
 }

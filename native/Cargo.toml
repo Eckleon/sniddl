@@ -16,12 +16,15 @@ serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["png", "gif", "webp"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 memmap2 = "0.9"
+# decodes custom alert sounds (mp3, mp4/m4a, wav, ogg, flac) once, when they're added
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "alac", "isomp4", "wav", "pcm", "adpcm", "ogg", "vorbis", "flac", "mkv"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
     "Win32_UI_Shell",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Threading",
