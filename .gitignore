@@ -1,6 +1,8 @@
-node_modules/
-dist/
+/target/
+/dist/
 .claude/
 *.log
-dist-native/
-native/target/
+
+# leftovers from the electron branch
+node_modules/
+bun.lock

@@ -1,4 +1,4 @@
-<p align="center"><img src="build/icon.png" width="120" alt="Sniddl logo"></p>
+<p align="center"><img src="assets/logo.png" width="120" alt="Sniddl logo"></p>
 
 # Sniddl
 
@@ -22,35 +22,36 @@ A friendly Twitch chat app for Windows. Watch any channel's chat, with tabs, emo
 
 Sniddl is read-only for now: you can watch chat but not send messages yet.
 
-## Native version (Rust)
+## About
 
-`native/` is Sniddl rewritten in Rust (egui) so it stays light while you game: one small exe, a fraction of the memory of the Electron app, and it only redraws when chat changes. It keeps the same features and carries over your settings from the Electron version the first time it runs.
+Sniddl is written in Rust (egui) so it stays light while you game: one small exe, little memory, and it only redraws when chat changes. The first time it runs it carries over your settings from the old Electron version, if that was used on this PC. The Electron version lives on the [`electron`](https://github.com/Eckleon/sniddl/tree/electron) branch.
 
 It also has a **game overlay** for people with one screen: click 🎮 (or press **Ctrl+Shift+O** anywhere) and chat becomes a small, see-through window on top of your game. Hover it to switch channels, change the background, move it (drag the logo) or resize it (bottom-right corner). Click 🔒 or press Ctrl+Shift+O to lock it so your clicks go through to the game; press Ctrl+Shift+O again to unlock. Games need to run in Borderless or Windowed fullscreen: in exclusive Fullscreen, Windows doesn't show other windows on top.
 
-```powershell
-.\tools\build-native.ps1
-```
+## Development
 
-This writes `dist-native\Sniddl-<version>-win64.exe`. It needs Rust (`rustup`, GNU toolchain) and Node (to add the icon). The version comes from `native/Cargo.toml`.
-
-## Development (Electron version)
+Needs Rust (`rustup`). To run it:
 
 ```powershell
-npm install
-npm start
+cargo run
 ```
+
+To build the release exe:
+
+```powershell
+.\tools\build.ps1
+```
+
+This writes `dist\Sniddl-<version>-win64.exe` with the icon and version details added (by `tools/stamp`). The version comes from `Cargo.toml`.
 
 ## Releasing an update
 
-1. Bump `version` in `native/Cargo.toml` (e.g. `0.3.0` → `0.3.1`).
-2. Build it with `.\tools\build-native.ps1`.
+1. Bump `version` in `Cargo.toml` (e.g. `0.3.0` → `0.3.1`).
+2. Build it with `.\tools\build.ps1`.
 3. Publish it as the latest GitHub release (needs the GitHub CLI signed in, `gh auth login`):
 
    ```powershell
-   gh release create v0.3.1 dist-native\Sniddl-0.3.1-win64.exe --title "Sniddl 0.3.1" --latest
+   gh release create v0.3.1 dist\Sniddl-0.3.1-win64.exe --title "Sniddl 0.3.1" --latest
    ```
 
 Running copies find the new release within a few hours, or right away via **Settings → Check for updates**. They look for a file named `Sniddl-<version>-win64.exe` on the latest release.
-
-The older Electron version is released with `.\tools\release.ps1 -Publish` (version in `package.json`), but it's no longer the one people download.

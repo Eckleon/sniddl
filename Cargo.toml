@@ -5,6 +5,9 @@ edition = "2021"
 description = "Sniddl - a light, friendly Twitch chat reader"
 publish = false
 
+[workspace]
+members = ["tools/stamp"]
+
 [dependencies]
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
 egui = { version = "0.31", default-features = false }

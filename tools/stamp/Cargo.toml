@@ -1,0 +1,9 @@
+[package]
+name = "stamp"
+version = "0.0.0"
+edition = "2021"
+description = "Puts the Sniddl icon and version details into the built exe"
+publish = false
+
+[dependencies]
+editpe = { version = "0.2", default-features = false, features = ["std"] }
