@@ -179,7 +179,9 @@ impl App {
         net::spawn_workers(4, jobs_rx, shared.clone(), images.clone(), ctx.clone());
         let _ = jobs.send(Job::GlobalEmotes);
         let irc = crate::irc::spawn(shared.clone(), ctx.clone());
-        crate::live::spawn_twitch_status(shared.clone(), ctx.clone());
+        if !crate::demo::on() {
+            crate::live::spawn_twitch_status(shared.clone(), ctx.clone());
+        }
 
         let (px, w, h) = crate::logo_rgba();
         let logo = ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px), TextureOptions::LINEAR);
@@ -246,8 +248,14 @@ impl App {
             sound_import: None,
             sound_msg: None,
         };
+        if crate::demo::on() {
+            crate::demo::settings(&mut app.settings);
+        }
         let mut sh = shared.lock().unwrap();
         app.sync_cfg(&mut sh);
+        if crate::demo::on() {
+            crate::demo::start(&mut sh, shared.clone(), ctx.clone());
+        }
         for name in app.settings.open.clone() {
             app.open_channel(&mut sh, &name, false);
         }

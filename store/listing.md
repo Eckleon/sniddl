@@ -15,6 +15,8 @@ Read stream chat on your PC. Sniddl shows Twitch, YouTube, Kick and TikTok LIVE 
 
 Sniddl is a small Windows app for reading stream chat.
 
+Chat is shown exactly as people type it, with no filtering, so it can include swearing or mature topics depending on the channel.
+
 Add a channel by typing its Twitch name or pasting a YouTube, Kick or TikTok link. Each channel gets its own tab with a count of new messages, and the tab goes red when someone mentions you. While a channel is live, its tab shows a red dot and how many people are watching.
 
 Turn on All in one tab and every open chat goes into a single feed. Each line starts with the Twitch, YouTube, Kick or TikTok logo, so you always know where it came from.
