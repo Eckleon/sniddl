@@ -1,0 +1,41 @@
+<p align="center"><img src="build/icon.png" width="120" alt="Sniddl logo"></p>
+
+# Sniddl
+
+A friendly Twitch chat app for Windows. Watch any channel's chat, with tabs, emotes and easy-to-use settings.
+
+**[Download the latest version](https://github.com/Eckleon/sniddl/releases/latest)**: get `Sniddl-Setup-x.y.z.exe` to install, or `Sniddl-Portable-x.y.z.exe` to run without installing.
+
+> Windows may say "Windows protected your PC" the first time, because Sniddl isn't code-signed. Click **More info**, then **Run anyway**.
+
+## Features
+
+- **Tabs for every channel**, with unread counts and a red count when someone mentions you
+- **Scroll up to pause** the chat while you read; one click jumps back to live
+- **Emotes** from Twitch, 7TV, BTTV and FFZ (hover for a bigger view)
+- **Click any name** to see that person's recent messages, highlight them or hide them
+- **Highlight words**, hide bots, dark/light theme, adjustable text size
+- **Pin on top** to keep chat over a game or stream
+- **Updates itself.** The installed app tells you when a new version is out and updates with one click.
+
+Sniddl is read-only for now: you can watch chat but not send messages yet.
+
+## Development
+
+```powershell
+npm install
+npm start
+```
+
+## Releasing an update
+
+1. Bump `"version"` in `package.json` (e.g. `0.1.0` → `0.1.1`).
+2. Run:
+
+   ```powershell
+   .\tools\release.ps1 -Publish
+   ```
+
+   This builds the installer and portable exe and publishes them as a GitHub release. It needs the GitHub CLI signed in (`gh auth login`).
+
+Installed copies of Sniddl find the new release within a few hours, or right away via **Settings → Check for updates**.
