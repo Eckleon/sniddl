@@ -523,6 +523,14 @@ impl App {
                 resp.on_hover_cursor(CursorIcon::ResizeNwSe);
             });
         }
+        // shown whether the overlay is locked or not; a dark pill keeps it readable over any game
+        if show_watermark() {
+            Area::new(Id::new("ov-watermark")).order(Order::Foreground).anchor(Align2::LEFT_BOTTOM, vec2(6.0, -4.0)).interactable(false).show(ctx, |ui| {
+                Frame::new().fill(Color32::from_black_alpha(110)).corner_radius(6).inner_margin(Margin::symmetric(6, 1)).show(ui, |ui| {
+                    ui.label(RichText::new("Powered by sniddl.com").size(10.5).color(Color32::from_white_alpha(190)));
+                });
+            });
+        }
         if let Some(until) = self.lock_hint_until {
             let now = Instant::now();
             if now >= until {
@@ -1868,7 +1876,9 @@ impl eframe::App for App {
             let frame = if overlay {
                 let a = (self.settings.overlay_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
                 let [r, g, b, _] = self.pal.bg.to_array();
-                Frame::new().fill(Color32::from_rgba_unmultiplied(r, g, b, a)).corner_radius(10).inner_margin(Margin::symmetric(0, 4))
+                // room at the bottom for the watermark, so it never covers chat
+                let bottom = if show_watermark() { 20 } else { 4 };
+                Frame::new().fill(Color32::from_rgba_unmultiplied(r, g, b, a)).corner_radius(10).inner_margin(Margin { left: 0, right: 0, top: 4, bottom })
             } else {
                 Frame::new().fill(self.pal.bg)
             };
@@ -2100,7 +2110,7 @@ fn how_long(since: i64) -> String {
     }
 }
 
-/// Whether to show "Powered by sniddl.com" in the status bar.
+/// Whether to show "Powered by sniddl.com" (in the status bar, and in the game overlay).
 /// Always on for now; this is where a paid copy will turn it off.
 fn show_watermark() -> bool {
     true
