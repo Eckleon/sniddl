@@ -59,6 +59,13 @@ header{display:flex;align-items:center;gap:8px;padding:8px 10px;background:var(-
 .update-bar .prog span{display:block;height:100%;background:var(--accent);transition:width .3s}
 .section[hidden]{display:none}
 .btn:disabled{opacity:.5;cursor:default}
+.sound-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:6px;margin-top:8px}
+.sound-opt{display:flex;align-items:center;justify-content:space-between;gap:6px;background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:7px 10px;font-size:13px}
+.sound-opt:hover{border-color:var(--muted)}
+.sound-opt.on{border-color:var(--accent);background:var(--accent-weak)}
+.sound-opt .play{color:var(--muted);font-size:11px}
+.sound-opt.on .play{color:var(--accent)}
+.seg.wrap{flex-wrap:wrap}
 
 /* Search bar */
 .searchbar{display:none;align-items:center;gap:8px;padding:8px 12px;background:var(--panel);border-bottom:1px solid var(--border)}
@@ -198,6 +205,7 @@ input[type=range]{accent-color:var(--accent);width:150px}
     <button class="icon-btn" id="addBtn" title="Add a channel"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
   </div>
   <button class="icon-btn" id="searchBtn" title="Search this chat (Ctrl+F)"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></button>
+  <button class="icon-btn" id="soundBtn" title="Sound alerts"><svg viewBox="0 0 24 24"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/><path class="slash" d="M2 2l20 20"/></svg></button>
   <button class="icon-btn" id="pinBtn" title="Keep Sniddl on top of other windows" hidden><svg viewBox="0 0 24 24"><path d="M9 4h6l-1 6 3 3v2H7v-2l3-3z"/><path d="M12 15v6"/></svg></button>
   <button class="icon-btn" id="settingsBtn" title="Settings"><svg viewBox="0 0 24 24"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg></button>
   <div class="status" id="status" title="Connection to Twitch chat"><span class="dot"></span><span class="stext">Connecting…</span></div>
@@ -259,6 +267,19 @@ input[type=range]{accent-color:var(--accent);width:150px}
       <div class="row"><span>Show badges (mod, sub…)</span><label class="switch"><input type="checkbox" id="badgeToggle"><span></span></label></div>
     </div>
     <div class="section">
+      <h3>Sound alerts</h3>
+      <p class="desc">Play a sound when a message arrives. Twitch doesn't share when someone is typing, so the sound plays when a message is sent.</p>
+      <div class="row" style="flex-direction:column;align-items:stretch">
+        <span>Play a sound for</span>
+        <div class="seg wrap" id="soundWhenSeg" style="margin-top:6px">
+          <button data-v="off">Off</button><button data-v="mentions">Mentions</button><button data-v="highlights">+ Highlights</button><button data-v="all">Every message</button>
+        </div>
+      </div>
+      <p class="desc" id="soundWhenHint" style="margin:6px 0 0"></p>
+      <div class="sound-grid" id="soundGrid"></div>
+      <div class="row" style="margin-top:6px"><span>Volume</span><input type="range" min="0" max="100" step="5" id="volRange"></div>
+    </div>
+    <div class="section">
       <h3>Your name</h3>
       <p class="desc">Messages that mention you get a red highlight, and the tab shows a red count.</p>
       <input class="text-in" id="usernameIn" placeholder="Your Twitch username" spellcheck="false">
@@ -289,7 +310,7 @@ input[type=range]{accent-color:var(--accent);width:150px}
 <script>
 'use strict';
 /* ---------------- Settings ---------------- */
-const DEFAULTS = {theme:'dark', fontSize:14, timestamps:true, badges:true, username:'', highlights:[], highlightUsers:[], hiddenUsers:[], recent:[], open:[]};
+const DEFAULTS = {theme:'dark', fontSize:14, timestamps:true, badges:true, username:'', highlights:[], highlightUsers:[], hiddenUsers:[], recent:[], open:[], soundWhen:'mentions', sound:'chime', volume:0.6, soundMuted:false};
 let settings = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem('sniddl.settings') || '{}'));
 const save = () => localStorage.setItem('sniddl.settings', JSON.stringify(settings));
 
@@ -607,13 +628,14 @@ function buildNotice(ch, m){
 }
 function flush(){
   flushScheduled = false;
+  let alertLevel = 0;
   for (const ch of channels.values()){
     if (!ch.pending.length) continue;
     const items = ch.pending; ch.pending = [];
     const frag = document.createDocumentFragment(); let added = 0, mention = false;
     for (const it of items){
       let node = null;
-      if (it.type === 'chat'){ node = buildChat(ch, it.m); if (node && node.dataset.mention) mention = true; }
+      if (it.type === 'chat'){ node = buildChat(ch, it.m); if (node){ if (node.dataset.mention) mention = true; alertLevel = Math.max(alertLevel, node.dataset.mention ? 3 : node.classList.contains('hl') ? 2 : 1); } }
       else if (it.type === 'notice') node = buildNotice(ch, it.m);
       else node = el('div','sys', it.text);
       if (!node) continue;
@@ -632,6 +654,7 @@ function flush(){
       ch.unread += added; if (mention) ch.mention = true;
     }
   }
+  if (alertLevel) alertFor(alertLevel);
   renderTabsLight();
 }
 let tabsTimer = null;
@@ -750,6 +773,60 @@ document.addEventListener('mouseover', e => {
   tt.style.top = (r.top > 150 ? r.top - 140 : r.bottom + 10) + 'px';
 });
 
+/* ---------------- Sound alerts ---------------- */
+const SOUNDS = [{id:'pop', name:'Pop'}, {id:'chime', name:'Chime'}, {id:'ding', name:'Ding'}, {id:'bubble', name:'Bubble'}, {id:'blip', name:'Blip'}];
+const soundEls = {};
+for (const s of SOUNDS){ const a = new Audio(`sounds/${s.id}.wav`); a.preload = 'auto'; a.load(); soundEls[s.id] = a; } // preloaded at start-up
+function playSound(id){
+  const base = soundEls[id || settings.sound] || soundEls.chime;
+  const a = base.cloneNode(); a.volume = Math.max(0, Math.min(1, settings.volume));
+  a.play().catch(() => {});
+}
+let lastAlert = 0;
+// level: 1 = any message, 2 = highlighted, 3 = mentions you
+function alertFor(level){
+  const w = settings.soundWhen;
+  if (settings.soundMuted || w === 'off') return;
+  if (level === 1 && w !== 'all') return;
+  if (level === 2 && w === 'mentions') return;
+  const now = performance.now(), gap = level === 1 ? 1500 : 400; // don't machine-gun in busy chats
+  if (now - lastAlert < gap) return;
+  lastAlert = now; playSound();
+}
+function soundsActive(){ return !settings.soundMuted && settings.soundWhen !== 'off'; }
+function renderSoundUi(){
+  document.querySelectorAll('#soundWhenSeg button').forEach(b => b.classList.toggle('on', b.dataset.v === settings.soundWhen));
+  $('soundWhenHint').textContent = {
+    off: 'No sounds.',
+    mentions: settings.username ? `When someone mentions ${settings.username}.` : 'Add your Twitch name below so Sniddl knows when you are mentioned.',
+    highlights: 'When you are mentioned, or a message matches your highlight words or people.',
+    all: 'For every message (at most one sound every 1.5 seconds). Best for quieter chats.',
+  }[settings.soundWhen] || '';
+  const grid = $('soundGrid'); grid.textContent = '';
+  for (const s of SOUNDS){
+    const b = el('button', 'sound-opt' + (s.id === settings.sound ? ' on' : ''));
+    b.append(el('span', null, s.name), el('span', 'play', '▶'));
+    b.title = `Use the ${s.name} sound (plays a preview)`;
+    b.addEventListener('click', () => { settings.sound = s.id; save(); renderSoundUi(); playSound(s.id); });
+    grid.append(b);
+  }
+  $('volRange').value = Math.round(settings.volume * 100);
+  const sb = $('soundBtn'), on = soundsActive();
+  sb.querySelector('.slash').style.display = on ? 'none' : '';
+  sb.classList.toggle('on', on);
+  sb.title = on ? 'Sound alerts on — click to mute' : 'Sound alerts off — click to turn on';
+}
+document.querySelectorAll('#soundWhenSeg button').forEach(b => b.addEventListener('click', () => {
+  settings.soundWhen = b.dataset.v; if (b.dataset.v !== 'off') settings.soundMuted = false; save(); renderSoundUi();
+}));
+$('volRange').addEventListener('input', e => { settings.volume = +e.target.value / 100; save(); });
+$('volRange').addEventListener('change', () => playSound());
+$('soundBtn').addEventListener('click', () => {
+  if (soundsActive()) settings.soundMuted = true;
+  else { settings.soundMuted = false; if (settings.soundWhen === 'off') settings.soundWhen = 'mentions'; playSound(); }
+  save(); renderSoundUi();
+});
+
 /* ---------------- Settings UI ---------------- */
 function toggleList(key, val){ const a = settings[key]; const i = a.indexOf(val); if (i >= 0) a.splice(i, 1); else a.push(val); save(); renderSettingsLists(); }
 function applyTheme(){
@@ -799,7 +876,7 @@ $('fontRange').addEventListener('input', e => { settings.fontSize = +e.target.va
 $('tsToggle').checked = settings.timestamps; $('tsToggle').addEventListener('change', e => { settings.timestamps = e.target.checked; save(); applyLook(); });
 $('badgeToggle').checked = settings.badges; $('badgeToggle').addEventListener('change', e => { settings.badges = e.target.checked; save(); applyLook(); });
 $('usernameIn').value = settings.username;
-$('usernameIn').addEventListener('change', e => { settings.username = (normalize(e.target.value) || ''); e.target.value = settings.username; save(); });
+$('usernameIn').addEventListener('change', e => { settings.username = (normalize(e.target.value) || ''); e.target.value = settings.username; save(); renderSoundUi(); });
 $('hlIn').addEventListener('keydown', e => { if (e.key === 'Enter'){ const v = e.target.value.trim(); if (v && !settings.highlights.includes(v)){ settings.highlights.push(v); save(); renderSettingsLists(); rehighlight(); } e.target.value = ''; } });
 $('hideIn').addEventListener('keydown', e => { if (e.key === 'Enter'){ const v = normalize(e.target.value); if (v && !settings.hiddenUsers.includes(v)){ settings.hiddenUsers.push(v); save(); renderSettingsLists(); applyHidden(); } e.target.value = ''; } });
 
@@ -888,7 +965,7 @@ if (window.sniddl && window.sniddl.updates){
 }
 
 /* ---------------- Start ---------------- */
-applyTheme(); applyLook(); renderSettingsLists();
+applyTheme(); applyLook(); renderSettingsLists(); renderSoundUi();
 loadGlobalEmotes();
 connect();
 const restore = settings.open.slice();

@@ -39,6 +39,7 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      autoplayPolicy: 'no-user-gesture-required', // alert sounds can play before you click anything
     },
   });
   Menu.setApplicationMenu(null);
