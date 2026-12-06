@@ -998,7 +998,19 @@ impl App {
                 ui.painter().circle_filled(r.center(), 4.0, c);
                 ui.label(RichText::new(t).small().color(p.muted));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new("Read-only · signing in to chat comes later").small().color(p.muted));
+                    if show_watermark() {
+                        let link = ui
+                            .add(Label::new(RichText::new("sniddl.com").small().color(p.accent)).sense(Sense::click()))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Open sniddl.com");
+                        if link.clicked() {
+                            platform::open_url("https://sniddl.com");
+                        }
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.label(RichText::new("Read-only · Powered by ").small().color(p.muted));
+                    } else {
+                        ui.label(RichText::new("Read-only").small().color(p.muted));
+                    }
                 });
             });
         });
@@ -2086,4 +2098,10 @@ fn how_long(since: i64) -> String {
         (h, m) if h < 24 => format!("{h}h {m}m"),
         (h, _) => format!("{}d {}h", h / 24, h % 24),
     }
+}
+
+/// Whether to show "Powered by sniddl.com" in the status bar.
+/// Always on for now; this is where a paid copy will turn it off.
+fn show_watermark() -> bool {
+    true
 }
