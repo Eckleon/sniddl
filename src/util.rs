@@ -134,12 +134,17 @@ pub fn channel_key(input: &str, default: crate::model::Platform) -> Option<Strin
         let rest = if lower.starts_with("kick.com/") { after("kick.com/") } else { after("kick:") };
         return kick_key(&rest);
     }
+    if lower.starts_with("tiktok.com/") || lower.starts_with("tt:") || lower.starts_with("tiktok:") {
+        let rest = ["tiktok.com/", "tt:", "tiktok:"].iter().find(|p| lower.starts_with(**p)).map_or(String::new(), |p| after(p));
+        return tiktok_key(&rest);
+    }
     if lower.starts_with("twitch.tv/") || lower.starts_with("twitch:") {
         return normalize(&s);
     }
     match default {
         Platform::YouTube => youtube_key(raw),
         Platform::Kick => kick_key(raw),
+        Platform::TikTok => tiktok_key(raw),
         _ => normalize(raw),
     }
 }
@@ -172,6 +177,18 @@ fn kick_key(rest: &str) -> Option<String> {
     let s: String = rest.trim().trim_start_matches(['@', '/']).to_lowercase().chars().take_while(|c| !matches!(c, '/' | '?' | '#') && !c.is_whitespace()).collect();
     let ok = (2..=30).contains(&s.len()) && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
     ok.then(|| format!("kick:{s}"))
+}
+
+/// Percent-encodes text for a URL query.
+pub fn url_encode(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// TikTok usernames: letters, numbers, "_" and "." ("@name", "tiktok.com/@name/live" or "name").
+fn tiktok_key(rest: &str) -> Option<String> {
+    let s: String = rest.trim().trim_start_matches(['/', '@']).to_lowercase().chars().take_while(|c| !matches!(c, '/' | '?' | '#') && !c.is_whitespace()).collect();
+    let ok = (2..=24).contains(&s.len()) && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.');
+    ok.then(|| format!("tt:{s}"))
 }
 
 /// "xQc", "#xqc", "https://twitch.tv/xqc?foo" -> "xqc". None if it can't be a channel name.

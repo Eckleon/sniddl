@@ -11,7 +11,7 @@ pub const KEEP_LIVE: usize = 400; // lines kept while following live chat
 pub const KEEP_PAUSED: usize = 3000; // lines kept while scrolled up reading
 
 /// Every channel has a key: "xqc" (Twitch), "yt:@handle", "yt:v:VIDEOID", "yt:c:UC…" (YouTube),
-/// "kick:name" (Kick), or ALL_KEY for the tab that combines every open chat.
+/// "kick:name" (Kick), "tt:name" (TikTok), or ALL_KEY for the tab that combines every open chat.
 pub const ALL_KEY: &str = "*all";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -19,6 +19,7 @@ pub enum Platform {
     Twitch,
     YouTube,
     Kick,
+    TikTok,
     All,
 }
 
@@ -30,6 +31,8 @@ impl Platform {
             Platform::YouTube
         } else if key.starts_with("kick:") {
             Platform::Kick
+        } else if key.starts_with("tt:") {
+            Platform::TikTok
         } else {
             Platform::Twitch
         }
@@ -39,6 +42,7 @@ impl Platform {
             Platform::Twitch => "Twitch",
             Platform::YouTube => "YouTube",
             Platform::Kick => "Kick",
+            Platform::TikTok => "TikTok",
             Platform::All => "All chats",
         }
     }
@@ -47,6 +51,7 @@ impl Platform {
             Platform::Twitch => "T",
             Platform::YouTube => "▶",
             Platform::Kick => "K",
+            Platform::TikTok => "♪",
             Platform::All => "∑",
         }
     }
@@ -55,12 +60,13 @@ impl Platform {
             Platform::Twitch => [0x91, 0x46, 0xff],
             Platform::YouTube => [0xff, 0x22, 0x22],
             Platform::Kick => [0x53, 0xfc, 0x18],
+            Platform::TikTok => [0xfe, 0x2c, 0x55],
             Platform::All => [0x8a, 0x8f, 0x98],
         }
     }
 }
 
-/// The name shown for a channel key: "yt:@lofigirl" -> "@lofigirl", "kick:xqc" -> "xqc".
+/// The name shown for a channel key: "yt:@lofigirl" -> "@lofigirl", "kick:xqc" -> "xqc", "tt:name" -> "@name".
 pub fn short_name(key: &str) -> String {
     if key == ALL_KEY {
         return "All chats".into();
@@ -70,6 +76,9 @@ pub fn short_name(key: &str) -> String {
     }
     if let Some(c) = key.strip_prefix("yt:c:") {
         return format!("channel {}", &c[..c.len().min(10)]);
+    }
+    if let Some(t) = key.strip_prefix("tt:") {
+        return format!("@{t}");
     }
     key.strip_prefix("yt:").or_else(|| key.strip_prefix("kick:")).unwrap_or(key).to_string()
 }

@@ -113,7 +113,7 @@ pub struct App {
     last_save: Instant,
     logo: TextureHandle,
     /// Twitch, YouTube and Kick logos, for marking messages in the combined tab
-    plat_icons: [TextureHandle; 3],
+    plat_icons: [TextureHandle; 4],
     pal: Pal,
     style_key: Option<(bool, i32)>,
     started: Instant,
@@ -153,7 +153,7 @@ pub struct App {
     hotkey_ok: bool,
     was_focused: bool,
     live: Option<(String, u32, u32, u32)>, // active channel: name, people chatting, messages a minute, busyness
-    // YouTube and Kick chats each have a reader thread; setting the flag stops it
+    // YouTube, Kick and TikTok chats each have a reader thread; setting the flag stops it
     readers: std::collections::HashMap<String, Arc<AtomicBool>>,
     add_platform: Platform,
     // custom alert sounds: the ones added so far, an import running on its own thread, and its outcome
@@ -183,7 +183,7 @@ impl App {
 
         let (px, w, h) = crate::logo_rgba();
         let logo = ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px), TextureOptions::LINEAR);
-        let plat_icons = [("twitch", crate::TWITCH_PNG), ("youtube", crate::YOUTUBE_PNG), ("kick", crate::KICK_PNG)].map(|(n, png)| {
+        let plat_icons = [("twitch", crate::TWITCH_PNG), ("youtube", crate::YOUTUBE_PNG), ("kick", crate::KICK_PNG), ("tiktok", crate::TIKTOK_PNG)].map(|(n, png)| {
             let (px, w, h) = crate::png_rgba(png);
             ctx.load_texture(n, egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px), TextureOptions::LINEAR)
         });
@@ -310,6 +310,10 @@ impl App {
                 }
                 Platform::YouTube | Platform::Kick => {
                     let stop = crate::live::spawn(name.clone(), self.shared.clone(), self.ctx.clone());
+                    self.readers.insert(name.clone(), stop);
+                }
+                Platform::TikTok => {
+                    let stop = crate::tiktok::spawn(name.clone(), self.shared.clone(), self.ctx.clone());
                     self.readers.insert(name.clone(), stop);
                 }
                 Platform::All => {}
@@ -840,7 +844,7 @@ impl App {
         TopBottomPanel::top("addbar").frame(Frame::new().fill(p.panel).inner_margin(Margin::symmetric(10, 6))).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                for plat in [Platform::Twitch, Platform::YouTube, Platform::Kick] {
+                for plat in [Platform::Twitch, Platform::YouTube, Platform::Kick, Platform::TikTok] {
                     let on = self.add_platform == plat;
                     let [r, g, b] = plat.color();
                     let col = Color32::from_rgb(r, g, b);
@@ -866,6 +870,7 @@ impl App {
                 let hint = match self.add_platform {
                     Platform::YouTube => "@handle or youtube.com link",
                     Platform::Kick => "Kick name or kick.com link",
+                    Platform::TikTok => "@name or tiktok.com link",
                     _ => "Channel name or twitch.tv link",
                 };
                 let w = (ui.available_width() - 120.0).max(80.0);
@@ -895,6 +900,7 @@ impl App {
                 let msg = match self.add_platform {
                     Platform::YouTube => "That doesn't look like a YouTube channel. Try their @handle, or paste a youtube.com link.",
                     Platform::Kick => "That doesn't look like a Kick channel name.",
+                    Platform::TikTok => "That doesn't look like a TikTok name. Try their @name, or paste a tiktok.com link.",
                     _ => "That doesn't look like a Twitch channel name.",
                 };
                 ui.label(RichText::new(msg).color(p.mention_border).small());
@@ -1018,8 +1024,8 @@ impl App {
                 self.logo_img(ui, 96.0);
                 ui.add_space(10.0);
                 ui.label(RichText::new("Sniddl").family(bold()).size(28.0));
-                ui.label(RichText::new("Friendly, lightweight Twitch, YouTube and Kick chat.").color(p.muted));
-                ui.label(RichText::new("Type a Twitch channel, or paste a YouTube or Kick link.").color(p.muted));
+                ui.label(RichText::new("Friendly, lightweight Twitch, YouTube, Kick and TikTok chat.").color(p.muted));
+                ui.label(RichText::new("Type a Twitch channel, or paste a YouTube, Kick or TikTok link.").color(p.muted));
                 ui.add_space(16.0);
                 let r = ui.add(
                     TextEdit::singleline(&mut self.welcome_text)
@@ -1040,7 +1046,7 @@ impl App {
                         self.actions.push(Action::Open(key));
                         self.welcome_err.clear();
                     } else {
-                        self.welcome_err = "That doesn't look like a channel. Twitch names use letters, numbers and underscores; for YouTube or Kick, paste a link (or type yt:@handle or kick:name).".into();
+                        self.welcome_err = "That doesn't look like a channel. Twitch names use letters, numbers and underscores; for YouTube, Kick or TikTok, paste a link (or type yt:@handle, kick:name or tt:name).".into();
                     }
                 }
                 if !self.welcome_err.is_empty() {
@@ -1075,7 +1081,7 @@ impl App {
             let plat = Platform::of(&ch.name);
             let short = short_name(&ch.name);
             let msg = if plat == Platform::All {
-                "Messages from every open chat show up here, each marked T (Twitch), ▶ (YouTube) or K (Kick).\nOpen more channels with ➕.".to_string()
+                "Messages from every open chat show up here, each marked with the logo of the site it came from.\nOpen more channels with ➕.".to_string()
             } else if ch.joined {
                 format!("Connected to {short}.\nWaiting for someone to say something…")
             } else if plat != Platform::Twitch {
@@ -1267,12 +1273,13 @@ impl App {
         }
     }
 
-    /// The Twitch / YouTube / Kick logo on messages in the combined tab.
+    /// The Twitch / YouTube / Kick / TikTok logo on messages in the combined tab.
     fn platform_mark(&self, ui: &mut Ui, plat: Platform, title: &str) {
         let tex = match plat {
             Platform::Twitch => &self.plat_icons[0],
             Platform::YouTube => &self.plat_icons[1],
             Platform::Kick => &self.plat_icons[2],
+            Platform::TikTok => &self.plat_icons[3],
             Platform::All => return,
         };
         let side = (self.settings.font_size * 1.1).round();
@@ -1426,6 +1433,8 @@ impl App {
                         let url = match plat {
                             Platform::YouTube => format!("https://www.youtube.com/@{login}"),
                             Platform::Kick => format!("https://kick.com/{login}"),
+                            // TikTok's page only shows display names, so look the person up
+                            Platform::TikTok => format!("https://www.tiktok.com/search/user?q={}", util::url_encode(&login)),
                             _ => format!("https://www.twitch.tv/{login}"),
                         };
                         if ui.add(Button::new(format!("{} profile ↗", plat.name())).fill(p.panel2)).clicked() {

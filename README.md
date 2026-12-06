@@ -2,7 +2,7 @@
 
 # Sniddl
 
-A friendly Twitch chat app for Windows. Watch any channel's chat, with tabs, emotes and easy-to-use settings.
+A friendly stream chat app for Windows: Twitch, YouTube, Kick and TikTok LIVE. Watch any channel's chat, with tabs, emotes and easy-to-use settings.
 
 Website: [sniddl.pages.dev](https://sniddl.pages.dev)
 
@@ -13,7 +13,8 @@ Website: [sniddl.pages.dev](https://sniddl.pages.dev)
 ## Features
 
 - **Tabs for every channel**, with unread counts and a red count when someone mentions you. In the Windows app each tab also shows whether the channel is live and how many are watching
-- **Twitch, YouTube and Kick** (Windows app): add a channel from any of them, or paste its link, and turn on **All in one tab** to read every open chat in one place, each line marked with where it came from. YouTube and Kick are read through their websites, no keys needed
+- **Twitch, YouTube, Kick and TikTok LIVE** (Windows app): add a channel from any of them, or paste its link, and turn on **All in one tab** to read every open chat in one place, each line marked with where it came from. YouTube and Kick are read through their websites, no keys needed
+- **TikTok LIVE** chat is read from TikTok's own live page, opened out of sight with Microsoft WebView2 (built into Windows 10 and 11). That page only runs while the person is live, and uses about 270 MB of memory while it does; Sniddl checks back every couple of minutes while they're offline and costs nothing extra then. Viewer levels and top-gifter badges show next to names
 - **Scroll up to pause** the chat while you read; one click jumps back to live
 - **Emotes** from Twitch, 7TV, BTTV and FFZ (hover for a bigger view)
 - **Click any name** to see that person's recent messages, highlight them or hide them

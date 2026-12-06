@@ -2,7 +2,7 @@
 name = "sniddl"
 version = "0.3.0"
 edition = "2021"
-description = "Sniddl - a light, friendly Twitch chat reader"
+description = "Sniddl - a light, friendly Twitch, YouTube, Kick and TikTok chat reader"
 publish = false
 
 [workspace]
@@ -31,6 +31,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Threading",
+    # TikTok LIVE chat is read through a hidden WebView2 page (see src/tiktok.rs)
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
 ] }
 
 [profile.release]
