@@ -4,6 +4,8 @@
 
 A friendly Twitch chat app for Windows. Watch any channel's chat, with tabs, emotes and easy-to-use settings.
 
+Website: [sniddl.pages.dev](https://sniddl.pages.dev)
+
 **[Download the latest version](https://github.com/Eckleon/sniddl/releases/latest)**: get `Sniddl-x.y.z-win64.exe` and run it. It's one file with nothing to install, and it updates itself. Coming from the older 0.1.0 installer? Download it once; your settings come along.
 
 > Windows may say "Windows protected your PC" the first time, because Sniddl isn't code-signed. Click **More info**, then **Run anyway**.
@@ -55,3 +57,13 @@ This writes `dist\Sniddl-<version>-win64.exe` with the icon and version details 
    ```
 
 Running copies find the new release within a few hours, or right away via **Settings → Check for updates**. They look for a file named `Sniddl-<version>-win64.exe` on the latest release.
+
+## Website
+
+The website is the `site/` folder: one plain `index.html` with its images, no build step. It's hosted on Cloudflare Pages as the project `sniddl`. To put changes live (needs Node and a Cloudflare login with access to that project, `npx wrangler login`):
+
+```powershell
+npx wrangler pages deploy site --project-name sniddl --branch main
+```
+
+When you release a new version, update the version number, size and changes list in `site/index.html` too.

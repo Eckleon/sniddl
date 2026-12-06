@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sniddl: read Twitch, YouTube and Kick chat on Windows</title>
+<meta name="description" content="Sniddl is a small, free Windows app for reading Twitch, YouTube and Kick chat, in tabs or all in one feed. Emotes, live viewer counts, sound alerts and a see-through game overlay.">
+<meta property="og:title" content="Sniddl">
+<meta property="og:description" content="A small Windows app for reading Twitch, YouTube and Kick chat.">
+<meta property="og:image" content="/logo-192.png">
+<meta name="theme-color" content="#1f1f24">
+<link rel="icon" href="/logo-64.png">
+<style>
+:root {
+  --paper: #1f1f24;
+  --ink: #eeecf4;
+  --soft: #aaa6b8;
+  --rule: rgba(255,255,255,.09);
+  --brand: #7c3aed;
+  --brand-dark: #6d28d9;
+  --link: #c4a6ff;
+  --twitch: #9146ff;
+  --youtube: #ff2a2a;
+  --kick: #53fc18;
+  --live: #ef4444;
+  --font: "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  --mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
+}
+* { box-sizing: border-box; }
+html { background: linear-gradient(160deg, #1e1e23 0%, #25232b 38%, #34214f 72%, #4b2590 100%) fixed var(--paper); min-height: 100%; }
+body { margin: 0; color: var(--ink); font: 17px/1.65 var(--font); -webkit-font-smoothing: antialiased; }
+a { color: var(--link); text-underline-offset: 3px; }
+a:hover { color: #fff; }
+img { display: block; }
+.wrap { width: min(1040px, 100% - 40px); margin: 0 auto; }
+code, .mono { font-family: var(--mono); font-size: .88em; }
+code { background: rgba(255,255,255,.08); padding: 1px 5px; border-radius: 4px; }
+kbd { font: 600 13px var(--mono); padding: 1px 6px; border: 1px solid #45405a; border-bottom-width: 2px; border-radius: 4px; background: #2a2731; color: var(--ink); white-space: nowrap; }
+
+/* top bar */
+.top { display: flex; align-items: center; gap: 22px; padding: 22px 0; }
+.brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 18px; color: var(--ink); text-decoration: none; margin-right: auto; }
+.brand img { width: 28px; height: 28px; }
+.top a:not(.brand) { color: var(--soft); text-decoration: none; font-size: 15px; }
+.top a:not(.brand):hover { color: var(--ink); text-decoration: underline; }
+
+/* intro */
+.intro { display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); gap: 56px; align-items: center; padding: 40px 0 72px; }
+h1 { font-size: 52px; line-height: 1.05; margin: 0 0 16px; letter-spacing: -.02em; }
+.intro p { font-size: 20px; color: #d6d3e0; margin: 0 0 28px; max-width: 30em; }
+.btn { display: inline-flex; align-items: center; gap: 10px; background: var(--brand); color: #fff; text-decoration: none; font-weight: 600; padding: 12px 20px; border-radius: 6px; }
+.btn:hover { background: var(--brand-dark); color: #fff; }
+.btn svg { width: 17px; height: 17px; }
+.meta { margin-top: 14px; font: 13.5px var(--mono); color: var(--soft); }
+.meta a { color: var(--soft); }
+
+/* sections */
+section { border-top: 1px solid var(--rule); padding: 56px 0; }
+h2 { font-size: 28px; margin: 0 0 8px; letter-spacing: -.01em; }
+.lede { color: var(--soft); margin: 0 0 32px; max-width: 38em; }
+.prose > * { max-width: 40em; }
+.prose p { margin: 0 0 16px; }
+
+.list { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 30px 40px; margin: 0; }
+.list dt { font-weight: 700; margin-bottom: 4px; }
+.list dd { margin: 0; color: #c6c2d2; font-size: 16px; }
+
+.split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 56px; align-items: start; }
+ol.steps { padding-left: 22px; margin: 0 0 16px; }
+ol.steps li { margin-bottom: 10px; padding-left: 4px; }
+.note { font-size: 15px; color: var(--soft); border-left: 3px solid var(--rule); padding-left: 12px; margin: 18px 0 0; }
+figure { margin: 0; }
+figcaption { font-size: 14px; color: var(--soft); margin-top: 10px; }
+
+.changes h3 { font-size: 18px; margin: 28px 0 6px; }
+.changes h3:first-of-type { margin-top: 0; }
+.changes h3 span { font: 400 14px var(--mono); color: var(--soft); margin-left: 8px; }
+.changes ul { margin: 0; padding-left: 20px; }
+.changes li { margin-bottom: 4px; }
+
+footer { border-top: 1px solid var(--rule); padding: 28px 0 48px; font-size: 14.5px; color: var(--soft); }
+footer .wrap { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+footer a { color: var(--soft); }
+
+/* the app window (an HTML drawing of it, not a screenshot) */
+.app { border-radius: 8px; background: #0f1115; border: 1px solid #2a2f3a; overflow: hidden; box-shadow: 0 24px 60px -20px rgba(0,0,0,.7), 0 0 0 1px rgba(255,255,255,.05); color: #e8eaf0; }
+.titlebar { display: flex; align-items: center; height: 32px; padding: 0 12px; font-size: 12.5px; color: #c9ccd4; gap: 8px; }
+.titlebar img { width: 16px; height: 16px; }
+.titlebar .ctl { margin-left: auto; display: flex; gap: 18px; color: #8d93a1; font-size: 13px; }
+.tabbar { display: flex; align-items: center; gap: 4px; padding: 6px 8px; background: #161922; border-bottom: 1px solid #222734; overflow: hidden; }
+.tabbar .logo { width: 24px; height: 24px; margin-right: 4px; }
+.tab { display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px; border-radius: 6px; font-size: 13px; color: #8d93a1; white-space: nowrap; }
+.tab.on { background: rgba(139,92,246,.18); color: #e8eaf0; box-shadow: inset 0 0 0 1px rgba(139,92,246,.55); }
+.mark { display: inline-grid; place-items: center; width: 17px; height: 16px; border-radius: 4px; font: 700 10px var(--font); color: #fff; flex: none; }
+.mark.t { background: var(--twitch); } .mark.y { background: var(--youtube); } .mark.k { background: var(--kick); color: #0b0d12; } .mark.a { background: #5b616e; }
+.live { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: #8d93a1; }
+.live::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--live); }
+.count { background: #8b5cf6; color: #fff; font-size: 10.5px; padding: 0 6px; border-radius: 8px; line-height: 16px; }
+.feed { height: 360px; padding: 8px 12px; display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden; font-size: 13.5px; }
+.line { display: flex; align-items: center; gap: 6px; padding: 3px 4px; border-radius: 4px; }
+.line .time { color: #6b7180; font-size: 11px; min-width: 48px; }
+.badge { width: 16px; height: 16px; border-radius: 4px; display: inline-grid; place-items: center; font-size: 10px; flex: none; }
+.line .who { font-weight: 700; }
+.line .msg { color: #dfe2e8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.line.mention { background: rgba(239,68,68,.14); box-shadow: inset 3px 0 0 var(--live); }
+.line.hl { background: rgba(234,179,8,.12); box-shadow: inset 3px 0 0 #eab308; }
+.emo { font-size: 17px; line-height: 1; }
+.statusbar { display: flex; justify-content: space-between; padding: 6px 12px; font-size: 11.5px; color: #8d93a1; border-top: 1px solid #1d222d; }
+
+/* overlay drawing */
+.game { position: relative; aspect-ratio: 16/9; border-radius: 8px; overflow: hidden; background: #222 url(/game.webp) center/cover; }
+.ov { position: absolute; left: 3%; top: 6%; width: 30%; border-radius: 5px; padding: 4px 6px; font-size: 9.5px; background: rgba(15,17,21,.45); color: #fff; }
+.ov .line { padding: 0; gap: 4px; text-shadow: 0 1px 2px rgba(0,0,0,.8); }
+.ov .line .msg { color: #fff; }
+.ov .time { display: none; }
+.ov .mark, .ov .badge { width: 12px; height: 11px; font-size: 7.5px; border-radius: 3px; }
+.ov .emo { font-size: 12px; }
+
+@media (max-width: 900px) {
+  .intro, .split { grid-template-columns: minmax(0, 1fr); gap: 36px; }
+  .list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 600px) {
+  .list { grid-template-columns: minmax(0, 1fr); }
+  h1 { font-size: 40px; }
+  .intro { padding-top: 16px; }
+  .top a.hide-sm { display: none; }
+  .tabbar .tab:nth-child(n+4) { display: none; }
+  .feed { height: 300px; }
+}
+</style>
+</head>
+<body>
+
+<div class="wrap top">
+  <a class="brand" href="/"><img src="/logo-64.png" alt="">Sniddl</a>
+  <a class="hide-sm" href="#changes">Changes</a>
+  <a href="https://github.com/Eckleon/sniddl">GitHub</a>
+  <a href="https://github.com/Eckleon/sniddl/releases/latest">Download</a>
+</div>
+
+<div class="wrap intro">
+  <div>
+    <h1>Sniddl</h1>
+    <p>A small Windows app for reading stream chat. Twitch, YouTube and Kick, each in its own tab or all together in one feed.</p>
+    <a class="btn" href="https://github.com/Eckleon/sniddl/releases/latest">
+      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 5.5 10.5 4.4v7.1H3V5.5Zm0 13 7.5 1.1v-7H3v5.9Zm8.4 1.2L21 21v-8.4h-9.6v7.1ZM11.4 4.3V11.5H21V3l-9.6 1.3Z"/></svg>
+      Download for Windows
+    </a>
+    <div class="meta">v0.3.0 · 7 MB · free · <a href="https://github.com/Eckleon/sniddl">source</a></div>
+  </div>
+
+  <figure>
+    <div class="app" role="img" aria-label="The Sniddl window with three chats in one tab">
+      <div class="titlebar"><img src="/logo-64.png" alt="">All chats — Sniddl<span class="ctl"><span>—</span><span>▢</span><span>✕</span></span></div>
+      <div class="tabbar">
+        <img class="logo" src="/logo-64.png" alt="">
+        <span class="tab on"><span class="mark a">∑</span>All chats<span class="live" data-v="all">28K</span></span>
+        <span class="tab"><span class="mark t">T</span>novaplays<span class="live" data-v="t">21K</span><span class="count">42</span></span>
+        <span class="tab"><span class="mark k">K</span>rileyroams<span class="live" data-v="k">2.4K</span><span class="count">7</span></span>
+        <span class="tab"><span class="mark y">▶</span>@lofi_lounge<span class="live" data-v="y">4.9K</span></span>
+      </div>
+      <div class="feed" id="feed"></div>
+      <div class="statusbar"><span>Connected</span><span>Read-only</span></div>
+    </div>
+    <figcaption>Three chats in one tab. The channels and chatters here are made up.</figcaption>
+  </figure>
+</div>
+
+<section>
+  <div class="wrap">
+    <h2>What it does</h2>
+    <p class="lede">No account and no API keys. It reads public chat the same way the websites do.</p>
+    <dl class="list">
+      <div><dt>A tab for each channel</dt><dd>Type a Twitch name, or paste a YouTube or Kick link. Tabs show how many new messages you haven't seen, and go red when someone mentions you.</dd></div>
+      <div><dt>Live or not</dt><dd>A red dot and the viewer count sit on each tab while that channel is streaming. Hover it for the stream title and how long they've been live.</dd></div>
+      <div><dt>All in one tab</dt><dd>Switch this on and every open chat goes into a single feed. Each line is marked T, ▶ or K so you know where it came from.</dd></div>
+      <div><dt>Emotes</dt><dd>Twitch, 7TV, BTTV and FFZ, plus YouTube and Kick's own. Hover one to see it bigger.</dd></div>
+      <div><dt>Scroll up to pause</dt><dd>Chat stops moving while you read back. One click takes you back to the newest messages.</dd></div>
+      <div><dt>Click a name</dt><dd>See what that person said recently, highlight them, or hide them.</dd></div>
+      <div><dt>Highlights</dt><dd>Pick words to show in yellow. Hide bots. Dark or light theme, and any text size.</dd></div>
+      <div><dt>Pin on top</dt><dd>Keep the window above everything else, next to your game or stream.</dd></div>
+      <div><dt>Light</dt><dd>One 7 MB exe, written in Rust. It only redraws when a new message comes in.</dd></div>
+    </dl>
+  </div>
+</section>
+
+<section>
+  <div class="wrap split">
+    <div class="prose">
+      <h2>Game overlay</h2>
+      <p>For playing on one screen. Chat turns into a small see-through window on top of your game.</p>
+      <ol class="steps">
+        <li>Press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd>, or click 🎮 in Sniddl.</li>
+        <li>Hover the overlay to move it, resize it, switch channels or change how see-through it is.</li>
+        <li>Press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd> again to lock it. Clicks go through to the game. Press it once more to unlock.</li>
+      </ol>
+      <p class="note">The game has to run in Borderless or Windowed fullscreen. In exclusive Fullscreen, Windows doesn't draw other windows on top.</p>
+    </div>
+    <figure>
+      <div class="game" role="img" aria-label="Sniddl's chat overlay on top of a game">
+                <div class="ov" id="ov"></div>
+      </div>
+      <figcaption>Roughly what it looks like over a game. Game screenshot: VALORANT, © Riot Games.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section>
+  <div class="wrap prose">
+    <h2>Sounds</h2>
+    <p>Sniddl can play a sound for every message, only for highlights, or only when you're mentioned. When chat gets busy the sounds thin out and get quieter on their own, so a raid doesn't turn into a wall of noise. If that's still too much, set it to Fewer or Much fewer. Right-click a tab to mute just that channel.</p>
+    <p>You can add your own sound from an mp3, mp4, m4a, wav, ogg or flac file. Sniddl cuts the silence off the start, keeps up to 10 seconds, and sets the volume to match the built-in sounds.</p>
+  </div>
+</section>
+
+<section>
+  <div class="wrap prose">
+    <h2>Getting it</h2>
+    <ol class="steps">
+      <li>Download <code>Sniddl-0.3.0-win64.exe</code> from the <a href="https://github.com/Eckleon/sniddl/releases/latest">latest release</a>. It's the whole app, nothing to install. Put it somewhere you'll keep it.</li>
+      <li>Run it. The first time, Windows may say "Windows protected your PC", because the app isn't code-signed. Click <b>More info</b>, then <b>Run anyway</b>.</li>
+      <li>Type a channel name and press Enter.</li>
+    </ol>
+    <p>Sniddl checks for new versions by itself and updates with one click. <b>Settings → Check for updates</b> checks straight away.</p>
+  </div>
+</section>
+
+<section>
+  <div class="wrap prose">
+    <h2>Not done yet</h2>
+    <ul>
+      <li>You can read chat but not send messages.</li>
+      <li>Windows only.</li>
+      <li>Not code-signed, so Windows warns you the first time you run it.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="changes" class="changes">
+  <div class="wrap prose">
+    <h2>Changes</h2>
+    <h3>0.3.0 <span>December 2026</span></h3>
+    <ul>
+      <li>Rewritten in Rust: one small exe that uses far less memory.</li>
+      <li>Game overlay (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd>).</li>
+      <li>YouTube and Kick chat, and an All chats tab.</li>
+      <li>Live status and viewer counts on tabs.</li>
+      <li>Add your own alert sounds. Sounds calm down in busy chats.</li>
+    </ul>
+    <h3>0.1.0 <span>December 2026</span></h3>
+    <ul>
+      <li>First release: Twitch chat in tabs, emotes, highlights, and updates from inside the app.</li>
+    </ul>
+    <p style="margin-top:20px"><a href="https://github.com/Eckleon/sniddl/releases">All releases on GitHub</a></p>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <span>Sniddl by <a href="https://github.com/Eckleon">Eckleon</a></span>
+    <span>Not affiliated with Twitch, YouTube, Kick or Riot Games.</span>
+  </div>
+</footer>
+
+<script>
+(() => {
+  // Made-up channels and chatters for the drawing of the app.
+  const P = { t: "T", y: "▶", k: "K" };
+  const people = [
+    ["t", "pixelpanda", "#ff7ab6"], ["t", "GGnoRe", "#4fc3f7"], ["k", "kickback_kai", "#a3e635"], ["y", "@mellowmoth", "#f59e0b"],
+    ["t", "zestyzebra", "#c084fc"], ["k", "turbo_tess", "#22d3ee"], ["y", "@quietquokka", "#fb7185"], ["t", "noodle_mode", "#facc15"],
+    ["k", "ollie_ollie", "#60a5fa"], ["y", "@sunny.side", "#34d399"], ["t", "crit_happens", "#f97316"], ["t", "LagWizard", "#38bdf8"]
+  ];
+  const lines = [
+    "that clutch was insane", "W stream", "LETS GOOO", "chat is moving so fast lol", "first time here",
+    "<span class=emo>😂</span>", "gg", "what game is this?", "hydrate check", "that was so clean",
+    "pog", "one more round!", "this song is good",
+    "<span class=emo>👀</span>", "who else is watching on all three lol", "LUL", "insane aim", "is that a new skin?"
+  ];
+  const badges = [["🛡", "#16a34a"], ["⭐", "#7c3aed"], ["", ""], ["", ""], ["", ""], ["", ""]];
+  const feed = document.getElementById("feed");
+  const ov = document.getElementById("ov");
+  const pick = a => a[Math.floor(Math.random() * a.length)];
+  const now = () => new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  function line(extra) {
+    const [plat, who, color] = pick(people);
+    const [b, bc] = pick(badges);
+    const el = document.createElement("div");
+    el.className = "line" + (extra || "");
+    const msg = extra === " mention" ? "@you are you on kick too?" : extra === " hl" ? "speedrun next week?" : pick(lines);
+    el.innerHTML = `<span class="time">${now()}</span><span class="mark ${plat}">${P[plat]}</span>` +
+      (b ? `<span class="badge" style="background:${bc}">${b}</span>` : "") +
+      `<span class="who" style="color:${color}">${who}</span><span class="msg">${msg}</span>`;
+    return el;
+  }
+  function push(box, max, extra) {
+    box.appendChild(line(extra));
+    const rows = box.querySelectorAll(".line");
+    if (rows.length > max) rows[0].remove();
+  }
+  for (let i = 0; i < 11; i++) push(feed, 12);
+  push(feed, 12, " hl");
+  for (let i = 0; i < 5; i++) push(ov, 5);
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  let n = 0;
+  setInterval(() => push(feed, 12, ++n % 19 === 0 ? " mention" : n % 13 === 0 ? " hl" : ""), 1300);
+  setInterval(() => push(ov, 5), 2000);
+})();
+</script>
+</body>
+</html>
