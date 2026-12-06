@@ -67,7 +67,7 @@ Running copies find the new release within a few hours, or right away via **Sett
 .\tools\build-msix.ps1
 ```
 
-This writes `dist\Sniddl-<version>-win64.msix` to upload in Partner Center; the Store signs it. Set the package identity in `tools\build-msix.ps1` to the values on the app's **Product identity** page first. Copies installed from the Store get their updates from the Store, so Sniddl's own updater stays off in them.
+This writes `dist\Sniddl-<version>-win64.msix` to upload in Partner Center, where the product is Sniddl (Store ID `9P8KF3JNG782`); the Store signs it. The package identity in `tools\build-msix.ps1` comes from that product's **Product identity** page. Copies installed from the Store get their updates from the Store, so Sniddl's own updater stays off in them.
 
 ### Installing a test package
 

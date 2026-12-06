@@ -4,15 +4,14 @@
 #   .\tools\build-msix.ps1          the package to upload to Partner Center (the Store signs it)
 #   .\tools\build-msix.ps1 -Sign    also sign it with a test certificate, to install it yourself
 #
-# The package identity below must match the app's Product identity page in Partner Center
-# (Product management -> Product identity). Until the name is reserved these are stand-ins;
-# once it is, put the real values in the defaults below so every build uses them.
+# The package identity below is the app's, from Partner Center (Sniddl -> Product management ->
+# Product identity, Store ID 9P8KF3JNG782). The Store rejects a package whose identity differs.
 param(
     [switch]$Sign,
     [switch]$SkipBuild,
-    [string]$IdentityName = 'Sniddl',
-    [string]$Publisher = 'CN=Sniddl',
-    [string]$PublisherDisplayName = 'Sniddl'
+    [string]$IdentityName = 'WizardZeb.Sniddl',
+    [string]$Publisher = 'CN=D14A4C19-D534-4EA6-AD28-CD7B68373D73',
+    [string]$PublisherDisplayName = 'WizardZeb'
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot

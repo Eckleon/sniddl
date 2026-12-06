@@ -116,12 +116,9 @@ Free, all markets. Leave "Microsoft Store" visibility on so people can find it b
 
 ## Package
 
-Upload `dist\Sniddl-<version>-win64.msix`, built with:
+Upload `dist\Sniddl-<version>-win64.msix`, built with `.\tools\build-msix.ps1`. Its identity
+(`WizardZeb.Sniddl`, publisher WizardZeb) is already set to the product's, Store ID `9P8KF3JNG782`.
+Once it's live, the Store page is https://apps.microsoft.com/detail/9P8KF3JNG782
 
-```powershell
-.\tools\build-msix.ps1 -IdentityName "<Package/Identity/Name>" -Publisher "<Package/Identity/Publisher>" -PublisherDisplayName "<Package/Properties/PublisherDisplayName>"
-```
-
-Copy those three values from **Product management → Product identity** once the name is reserved.
 Partner Center will ask about the **runFullTrust** capability: say Sniddl is a desktop app
 (Rust and Win32) packaged as MSIX, and needs full trust to run as one.
