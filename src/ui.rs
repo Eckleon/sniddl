@@ -112,6 +112,8 @@ pub struct App {
     saved: Settings,
     last_save: Instant,
     logo: TextureHandle,
+    /// Twitch, YouTube and Kick logos, for marking messages in the combined tab
+    plat_icons: [TextureHandle; 3],
     pal: Pal,
     style_key: Option<(bool, i32)>,
     started: Instant,
@@ -181,6 +183,10 @@ impl App {
 
         let (px, w, h) = crate::logo_rgba();
         let logo = ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px), TextureOptions::LINEAR);
+        let plat_icons = [("twitch", crate::TWITCH_PNG), ("youtube", crate::YOUTUBE_PNG), ("kick", crate::KICK_PNG)].map(|(n, png)| {
+            let (px, w, h) = crate::png_rgba(png);
+            ctx.load_texture(n, egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px), TextureOptions::LINEAR)
+        });
 
         let upd: update::Shared = Arc::new(Mutex::new(Upd::Idle));
         update::start_background_checks(upd.clone(), ctx.clone());
@@ -196,6 +202,7 @@ impl App {
             settings,
             last_save: Instant::now(),
             logo,
+            plat_icons,
             pal: Pal::dark(),
             style_key: None,
             started: Instant::now(),
@@ -1179,7 +1186,7 @@ impl App {
         let channel = line.from.as_deref().unwrap_or(channel);
         let source = line.from.as_deref().map(|f| {
             let plat = Platform::of(f);
-            util::Badge { glyph: plat.glyph(), color: plat.color(), title: format!("{} on {}", short_name(f), plat.name()) }
+            (plat, format!("{} on {}", short_name(f), plat.name()))
         });
         let (fill, bar) = if line.mention {
             (p.mention, Some(p.mention_border))
@@ -1207,8 +1214,8 @@ impl App {
                             ui.label(RichText::new(time).color(p.muted).size((fs * 0.8).max(10.0)));
                             ui.add_space(7.0);
                         }
-                        if let Some(b) = &source {
-                            self.platform_mark(ui, b);
+                        if let Some((plat, title)) = &source {
+                            self.platform_mark(ui, *plat, title);
                         }
                         if self.settings.badges && !compact {
                             for b in badges {
@@ -1234,8 +1241,8 @@ impl App {
                 LineKind::Notice { title, who, body } => {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                        if let Some(b) = &source {
-                            self.platform_mark(ui, b);
+                        if let Some((plat, title)) = &source {
+                            self.platform_mark(ui, *plat, title);
                         }
                         ui.add(Label::new(RichText::new(title).family(bold())).wrap());
                     });
@@ -1260,18 +1267,16 @@ impl App {
         }
     }
 
-    /// The solid platform mark (T / ▶ / K) on messages in the combined tab.
-    fn platform_mark(&self, ui: &mut Ui, b: &util::Badge) {
-        let [r, g, bl] = b.color;
-        Frame::new()
-            .fill(Color32::from_rgb(r, g, bl).gamma_multiply(0.8))
-            .corner_radius(4)
-            .inner_margin(Margin::symmetric(4, 0))
-            .show(ui, |ui| {
-                ui.label(RichText::new(b.glyph).size(self.settings.font_size * 0.75).color(Color32::WHITE).family(bold()));
-            })
-            .response
-            .on_hover_text(&b.title);
+    /// The Twitch / YouTube / Kick logo on messages in the combined tab.
+    fn platform_mark(&self, ui: &mut Ui, plat: Platform, title: &str) {
+        let tex = match plat {
+            Platform::Twitch => &self.plat_icons[0],
+            Platform::YouTube => &self.plat_icons[1],
+            Platform::Kick => &self.plat_icons[2],
+            Platform::All => return,
+        };
+        let side = (self.settings.font_size * 1.1).round();
+        ui.add(egui::Image::new(tex).fit_to_exact_size(vec2(side, side)).sense(Sense::hover())).on_hover_text(title);
         ui.add_space(5.0);
     }
 
@@ -1571,10 +1576,12 @@ impl App {
     fn settings_body(&mut self, ui: &mut Ui) {
         let p = self.pal;
         let ctx = ui.ctx().clone();
+        // keep clear of the scroll bar
+        ui.set_max_width(ui.available_width() - 12.0);
 
         section(ui, &p, "UPDATES");
         ui.horizontal(|ui| {
-            ui.label(format!("You're on Sniddl v{}", update::VERSION));
+            ui.label(format!("Sniddl v{}", update::VERSION));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let busy = matches!(*self.upd.lock().unwrap(), Upd::Checking | Upd::Downloading { .. });
                 if ui.add_enabled(!busy, Button::new("Check for updates")).clicked() {
@@ -1589,97 +1596,78 @@ impl App {
         });
         let status = match &*self.upd.lock().unwrap() {
             Upd::Idle => String::new(),
-            Upd::Checking => "Checking for updates…".into(),
-            Upd::UpToDate => "You're up to date ✓".into(),
+            Upd::Checking => "Checking…".into(),
+            Upd::UpToDate => "Up to date ✓".into(),
             Upd::Available { version, .. } => format!("Version {version} is available."),
-            Upd::Downloading { version, pct } => format!("Downloading version {version}… {pct}%"),
-            Upd::Ready { version, .. } => format!("Version {version} is ready. Restart Sniddl to finish."),
+            Upd::Downloading { version, pct } => format!("Downloading {version}… {pct}%"),
+            Upd::Ready { version, .. } => format!("Version {version} is ready. Restart to finish."),
             Upd::Error { msg, .. } => msg.clone(),
         };
         if !status.is_empty() {
-            ui.label(RichText::new(status).small().color(p.muted));
+            hint(ui, &p, &status);
         }
 
-        section(ui, &p, "LOOK & FEEL");
+        section(ui, &p, "LOOK");
         row(ui, "Theme", |ui| {
             seg(ui, &mut self.settings.theme, &[("dark", "Dark"), ("light", "Light"), ("system", "Auto")]);
         });
         row(ui, "Text size", |ui| {
             ui.add(Slider::new(&mut self.settings.font_size, 11.0..=20.0).step_by(1.0).show_value(false));
         });
-        ui.checkbox(&mut self.settings.timestamps, "Show time next to messages");
-        ui.checkbox(&mut self.settings.badges, "Show badges (mod, sub…)");
-        ui.checkbox(&mut self.settings.animate_emotes, "Animated emotes");
-        ui.label(RichText::new("Turning animations off makes Sniddl use even less of your GPU while you play.").small().color(p.muted));
+        ui.checkbox(&mut self.settings.timestamps, "Timestamps");
+        ui.checkbox(&mut self.settings.badges, "Badges");
+        ui.checkbox(&mut self.settings.animate_emotes, "Animated emotes")
+            .on_hover_text("Turn off to use less of your GPU while you play.");
 
         section(ui, &p, "GAME OVERLAY");
-        ui.label(
-            RichText::new("Only one screen? Show chat in a small see-through window on top of your game.")
-                .small()
-                .color(p.muted),
-        );
-        ui.add_space(4.0);
         if ui
             .add(Button::new(RichText::new("🎮  Start game overlay").color(Color32::WHITE)).fill(p.accent).min_size(vec2(0.0, 30.0)).corner_radius(8))
+            .on_hover_text("Shows chat in a small see-through window on top of your game.\nYour game needs to run in Borderless or Windowed fullscreen.")
             .clicked()
         {
             self.actions.push(Action::Overlay(true));
         }
+        ui.add_space(2.0);
         row(ui, "Background", |ui| {
             let mut v = (self.settings.overlay_opacity * 100.0).round();
             if ui.add(Slider::new(&mut v, 0.0..=100.0).suffix("%")).changed() {
                 self.settings.overlay_opacity = v / 100.0;
             }
         });
-        ui.checkbox(&mut self.settings.overlay_compact, "Compact: hide time and badges in the overlay");
-        let keys = if self.hotkey_ok {
-            "Press Ctrl+Shift+O any time, even in a game, to start the overlay or lock it. Locked, your clicks go through to the game; press Ctrl+Shift+O again to unlock and move, resize or scroll it."
+        ui.checkbox(&mut self.settings.overlay_compact, "Compact").on_hover_text("Hide timestamps and badges in the overlay.");
+        if self.hotkey_ok {
+            hint(ui, &p, "Ctrl+Shift+O starts or locks the overlay.")
+                .on_hover_text("Locked, your clicks go through to the game. Press Ctrl+Shift+O again to unlock it.");
         } else {
-            "Ctrl+Shift+O is already used by another app. Use the 🔒 button to lock the overlay, and Alt+Tab to Sniddl to unlock it."
-        };
-        ui.label(RichText::new(keys).small().color(p.muted));
-        ui.label(
-            RichText::new("Set your game to Borderless or Windowed fullscreen. In exclusive Fullscreen, Windows doesn't show other windows on top of the game.")
-                .small()
-                .color(p.muted),
-        );
-
-        section(ui, &p, "SOUND ALERTS");
-        ui.label(
-            RichText::new("Play a sound when a message arrives. Twitch doesn't share when someone is typing, so the sound plays when a message is sent.")
-                .small()
-                .color(p.muted),
-        );
-        ui.add_space(4.0);
-        ui.label("Play a sound for");
-        if seg(ui, &mut self.settings.sound_when, &[("off", "Off"), ("mentions", "Mentions"), ("highlights", "+ Highlights"), ("all", "Every message")]) {
-            if self.settings.sound_when != "off" {
-                self.settings.sound_muted = false;
-            }
-            self.cfg_dirty = true;
+            hint(ui, &p, "Ctrl+Shift+O is taken by another app. Use the 🔒 button instead.");
         }
-        let hint = match self.settings.sound_when.as_str() {
-            "off" => "No sounds.".to_string(),
-            "mentions" if self.settings.username.is_empty() => "Add your Twitch name below so Sniddl knows when you are mentioned.".into(),
-            "mentions" => format!("When someone mentions {}.", self.settings.username),
-            "highlights" => "When you are mentioned, or a message matches your highlight words or people.".into(),
-            _ => "For every message. In busy chats, the setting below keeps it from turning into constant noise.".into(),
-        };
-        ui.label(RichText::new(hint).small().color(p.muted));
-        if self.settings.sound_when == "all" {
-            ui.add_space(6.0);
-            ui.label("In busy chats");
-            if seg(ui, &mut self.settings.sound_busy, &[("auto", "Auto"), ("every", "Every message"), ("fewer", "Fewer"), ("much-fewer", "Much fewer")]) {
+
+        section(ui, &p, "SOUNDS");
+        row(ui, "Play for", |ui| {
+            if seg(ui, &mut self.settings.sound_when, &[("all", "All"), ("highlights", "Highlights"), ("mentions", "Mentions"), ("off", "Off")]) {
+                if self.settings.sound_when != "off" {
+                    self.settings.sound_muted = false;
+                }
                 self.cfg_dirty = true;
             }
+        });
+        if self.settings.sound_when == "mentions" && self.settings.username.is_empty() {
+            hint(ui, &p, "Add your name below so Sniddl knows when you're mentioned.");
+        }
+        if self.settings.sound_when == "all" {
+            row(ui, "Busy chats", |ui| {
+                if seg(ui, &mut self.settings.sound_busy, &[("much-fewer", "Rare"), ("fewer", "Fewer"), ("auto", "Auto"), ("every", "All")]) {
+                    self.cfg_dirty = true;
+                }
+            });
             let busy_hint = match self.settings.sound_busy.as_str() {
-                "every" => "A sound for every message, however busy the chat is.",
-                "fewer" => "At most 10 sounds a minute for each channel.",
-                "much-fewer" => "At most 3 sounds a minute for each channel.",
-                _ => "Every message in small chats; fewer sounds the more people are chatting.",
+                "every" => "A sound for every message.",
+                "fewer" => "Up to 10 sounds a minute per channel.",
+                "much-fewer" => "Up to 3 sounds a minute per channel.",
+                _ => "Fewer sounds the faster chat moves.",
             };
-            ui.label(RichText::new(busy_hint).small().color(p.muted));
-            if ui.checkbox(&mut self.settings.sound_softer, "Softer sounds in busy chats").changed() {
+            hint(ui, &p, busy_hint);
+            if ui.checkbox(&mut self.settings.sound_softer, "Quieter in busy chats").changed() {
                 self.cfg_dirty = true;
             }
             if let Some((key, chatters, rate, busyness)) = self.live.clone() {
@@ -1691,33 +1679,29 @@ impl App {
                     _ => Busy::Auto,
                 };
                 let sounds = match model::busy_limit(busy, busyness) {
-                    None => "a sound for every message".to_string(),
-                    Some(n) => format!("at most {n} sounds a minute"),
+                    None => "every message".to_string(),
+                    Some(n) => format!("up to {n}/min"),
                 };
                 let vol = if self.settings.sound_softer { (model::softness(busyness) * 100.0).round() as u32 } else { 100 };
-                let muted = self.settings.muted_channels.contains(&key);
-                let text = if muted {
-                    format!("{name} is muted (right-click its tab to change).")
+                let text = if self.settings.muted_channels.contains(&key) {
+                    format!("{name} is muted.")
                 } else {
-                    format!(
-                        "{name} right now: {chatters} {} chatting, {rate} message{} a minute → {sounds}{}.",
-                        if chatters == 1 { "person" } else { "people" },
-                        if rate == 1 { "" } else { "s" },
-                        if vol < 100 { format!(" at {vol}% volume") } else { String::new() }
-                    )
+                    format!("{name}: {rate} msgs/min → {sounds}{}", if vol < 100 { format!(", {vol}% volume") } else { String::new() })
                 };
                 Frame::new().fill(p.panel2).corner_radius(8).inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
-                    ui.label(RichText::new(text).small());
+                    ui.label(RichText::new(text).small()).on_hover_text(format!(
+                        "{chatters} {} chatting right now",
+                        if chatters == 1 { "person" } else { "people" }
+                    ));
                 });
             }
         }
-        ui.label(RichText::new("Right-click a channel's tab to mute or unmute just that channel.").small().color(p.muted));
-        ui.add_space(2.0);
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             for (id, name, _) in sound::SOUNDS {
                 let on = self.settings.sound == id;
                 let b = Button::new(format!("{name}  ▶")).selected(on).min_size(vec2(92.0, 28.0));
-                if ui.add(b).on_hover_text(format!("Use the {name} sound (plays a preview)")).clicked() {
+                if ui.add(b).on_hover_text("Use this sound (plays a preview)").clicked() {
                     self.settings.sound = id.to_string();
                     self.cfg_dirty = true;
                     sound::play(id, self.settings.volume);
@@ -1736,10 +1720,12 @@ impl App {
                 sound::play(&self.settings.sound, self.settings.volume);
             }
         });
+        hint(ui, &p, "Right-click a tab to mute that channel.");
 
         section(ui, &p, "YOUR NAME");
-        ui.label(RichText::new("Messages that mention you get a red highlight (and a sound, if that's on).").small().color(p.muted));
-        let r = ui.add(TextEdit::singleline(&mut self.username_input).hint_text("Your Twitch name").desired_width(f32::INFINITY));
+        let r = ui
+            .add(TextEdit::singleline(&mut self.username_input).hint_text("Your Twitch name").desired_width(f32::INFINITY))
+            .on_hover_text("Messages that mention you get a red highlight.");
         if r.lost_focus() {
             let v = util::normalize(&self.username_input).unwrap_or_default();
             self.username_input = v.clone();
@@ -1750,8 +1736,9 @@ impl App {
         }
 
         section(ui, &p, "HIGHLIGHT WORDS");
-        ui.label(RichText::new("Messages containing these words get a yellow highlight. Press Enter to add.").small().color(p.muted));
-        let r = ui.add(TextEdit::singleline(&mut self.hl_input).hint_text("Add a word…").desired_width(f32::INFINITY));
+        let r = ui
+            .add(TextEdit::singleline(&mut self.hl_input).hint_text("Add a word, then press Enter").desired_width(f32::INFINITY))
+            .on_hover_text("Messages with these words get a yellow highlight.");
         if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             let v = self.hl_input.trim().to_string();
             if !v.is_empty() && !self.settings.highlights.contains(&v) {
@@ -1762,21 +1749,21 @@ impl App {
             self.hl_input.clear();
             r.request_focus();
         }
-        if chips(ui, &p, &mut self.settings.highlights) {
+        if chips(ui, &p, &mut self.settings.highlights, None) {
             self.cfg_dirty = true;
             self.need_rehl = true;
         }
 
         section(ui, &p, "HIGHLIGHTED PEOPLE");
-        ui.label(RichText::new("Click a name in chat and choose Highlight to add someone.").small().color(p.muted));
-        if chips(ui, &p, &mut self.settings.highlight_users) {
+        if chips(ui, &p, &mut self.settings.highlight_users, Some("None yet. Click a name in chat to add someone.")) {
             self.cfg_dirty = true;
             self.need_rehl = true;
         }
 
         section(ui, &p, "HIDDEN PEOPLE");
-        ui.label(RichText::new("You won't see messages from these people. Press Enter to add.").small().color(p.muted));
-        let r = ui.add(TextEdit::singleline(&mut self.hide_input).hint_text("Add a name…").desired_width(f32::INFINITY));
+        let r = ui
+            .add(TextEdit::singleline(&mut self.hide_input).hint_text("Add a name, then press Enter").desired_width(f32::INFINITY))
+            .on_hover_text("You won't see messages from these people.");
         if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             if let Some(v) = util::normalize(&self.hide_input) {
                 if !self.settings.hidden_users.contains(&v) {
@@ -1788,7 +1775,7 @@ impl App {
             self.hide_input.clear();
             r.request_focus();
         }
-        if chips(ui, &p, &mut self.settings.hidden_users) {
+        if chips(ui, &p, &mut self.settings.hidden_users, None) {
             self.cfg_dirty = true;
         }
         ui.add_space(20.0);
@@ -1983,13 +1970,18 @@ fn icon_btn(ui: &mut Ui, p: &Pal, glyph: &str, on: bool, tip: &str) -> Response 
 }
 
 fn section(ui: &mut Ui, p: &Pal, title: &str) {
-    ui.add_space(14.0);
+    ui.add_space(18.0);
     ui.label(RichText::new(title).size(11.5).family(bold()).color(p.muted));
     ui.add_space(4.0);
 }
 
+/// A short grey line under a setting.
+fn hint(ui: &mut Ui, p: &Pal, text: &str) -> egui::Response {
+    ui.label(RichText::new(text).small().color(p.muted))
+}
+
 fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::left_to_right(Align::Center), |ui| {
         ui.label(label);
         ui.with_layout(Layout::right_to_left(Align::Center), add);
     });
@@ -2009,11 +2001,13 @@ fn seg(ui: &mut Ui, cur: &mut String, opts: &[(&str, &str)]) -> bool {
     changed
 }
 
-fn chips(ui: &mut Ui, p: &Pal, list: &mut Vec<String>) -> bool {
+fn chips(ui: &mut Ui, p: &Pal, list: &mut Vec<String>, empty: Option<&str>) -> bool {
     let mut remove = None;
     ui.horizontal_wrapped(|ui| {
         if list.is_empty() {
-            ui.label(RichText::new("None yet").italics().color(p.muted));
+            if let Some(t) = empty {
+                ui.label(RichText::new(t).small().color(p.muted));
+            }
         }
         for (i, v) in list.iter().enumerate() {
             Frame::new().fill(p.panel2).corner_radius(12).inner_margin(Margin::symmetric(8, 2)).show(ui, |ui| {

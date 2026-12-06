@@ -14,8 +14,16 @@ mod util;
 
 pub const LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
 
+pub const TWITCH_PNG: &[u8] = include_bytes!("../assets/platforms/twitch.png");
+pub const YOUTUBE_PNG: &[u8] = include_bytes!("../assets/platforms/youtube.png");
+pub const KICK_PNG: &[u8] = include_bytes!("../assets/platforms/kick.png");
+
 pub fn logo_rgba() -> (Vec<u8>, u32, u32) {
-    match image::load_from_memory(LOGO_PNG) {
+    png_rgba(LOGO_PNG)
+}
+
+pub fn png_rgba(png: &[u8]) -> (Vec<u8>, u32, u32) {
+    match image::load_from_memory(png) {
         Ok(img) => {
             let img = img.to_rgba8();
             let (w, h) = img.dimensions();
