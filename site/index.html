@@ -122,6 +122,11 @@ img.mark { object-fit: contain; }
 .emo { font-size: 17px; line-height: 1; }
 .statusbar { display: flex; justify-content: space-between; padding: 6px 12px; font-size: 11.5px; color: #8d93a1; border-top: 1px solid #1d222d; }
 
+/* the video */
+.clip { align-items: center; }
+.clipfig video { display: block; width: 100%; max-width: 340px; height: auto; aspect-ratio: 9/16; margin: 0 auto; border-radius: 18px; background: #000; box-shadow: 0 24px 60px rgba(0,0,0,.45), 0 0 0 1px rgba(255,255,255,.08); }
+.clipfig figcaption { text-align: center; }
+
 /* overlay drawing */
 .game { position: relative; aspect-ratio: 16/9; border-radius: 8px; overflow: hidden; background: #222 url(/game.webp) center/cover; }
 .ov { position: absolute; left: 3%; top: 6%; width: 30%; border-radius: 5px; padding: 4px 6px; font-size: 9.5px; background: rgba(15,17,21,.45); color: #fff; }
@@ -156,7 +161,7 @@ img.mark { object-fit: contain; }
 <div class="wrap intro">
   <div>
     <h1>Sniddl</h1>
-    <p>A small Windows app for reading stream chat. Twitch, YouTube and Kick, each in its own tab or all together in one feed.</p>
+    <p>A small Windows app for reading stream chat. Twitch, YouTube, Kick and TikTok LIVE, each in its own tab or all together in one feed.</p>
     <a class="btn" href="https://apps.microsoft.com/detail/9p8kf3jng782?hl=en-US&amp;gl=US">
       <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 5.5 10.5 4.4v7.1H3V5.5Zm0 13 7.5 1.1v-7H3v5.9Zm8.4 1.2L21 21v-8.4h-9.6v7.1ZM11.4 4.3V11.5H21V3l-9.6 1.3Z"/></svg>
       Get it from Microsoft Store
@@ -181,6 +186,33 @@ img.mark { object-fit: contain; }
     <figcaption>Twitch, Kick and YouTube chat together in one tab, or each on its own. The channels and chatters here are made up.</figcaption>
   </figure>
 </div>
+
+<section id="video">
+  <div class="wrap split clip">
+    <div class="prose">
+      <h2>See it in 25 seconds</h2>
+      <p>Chat from Twitch, YouTube, Kick and TikTok LIVE coming into one tab, each line marked with where it came from. Then the see-through overlay, on top of a game.</p>
+      <p class="note">Recorded in Sniddl itself. The channels, the chatters and the racing game were made up for the video.</p>
+    </div>
+    <figure class="clipfig">
+      <video id="clip" src="/sniddl-clip.mp4" poster="/sniddl-clip.webp" width="720" height="1280" controls muted loop playsinline preload="none" aria-label="A 25 second video of Sniddl: every chat in one tab, then the game overlay"></video>
+    </figure>
+  </div>
+  <script>
+  // play (muted) while the video is on screen, unless the visitor prefers less motion
+  (function () {
+    const v = document.getElementById('clip');
+    if (!('IntersectionObserver' in window) || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    let userPaused = false;
+    v.addEventListener('pause', () => { if (v.dataset.auto !== '1') userPaused = true; v.dataset.auto = ''; });
+    v.addEventListener('play', () => { userPaused = false; });
+    new IntersectionObserver(([e]) => {
+      if (e.isIntersecting && !userPaused) v.play().catch(() => {});
+      else if (!e.isIntersecting && !v.paused) { v.dataset.auto = '1'; v.pause(); }
+    }, { threshold: 0.5 }).observe(v);
+  })();
+  </script>
+</section>
 
 <section>
   <div class="wrap">
