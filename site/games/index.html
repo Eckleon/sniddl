@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Games · Sniddl</title>
+<meta name="description" content="Small free games from Sniddl that run in your browser. Nothing to install.">
+<meta property="og:title" content="Sniddl games">
+<meta property="og:description" content="Small free games that run in your browser.">
+<meta property="og:image" content="/games/sniddl.png">
+<meta name="theme-color" content="#1f1f24">
+<link rel="icon" href="/logo-64.png">
+<style>
+:root { --ink: #eeecf4; --soft: #aaa6b8; --rule: rgba(255,255,255,.09); --brand: #7c3aed; --brand-dark: #6d28d9; --link: #c4a6ff; --font: "Segoe UI", system-ui, -apple-system, Roboto, sans-serif; }
+* { box-sizing: border-box; }
+html { background: linear-gradient(160deg, #1e1e23 0%, #25232b 38%, #34214f 72%, #4b2590 100%) fixed #1f1f24; min-height: 100%; }
+body { margin: 0; color: var(--ink); font: 17px/1.65 var(--font); -webkit-font-smoothing: antialiased; }
+a { color: var(--link); text-underline-offset: 3px; }
+a:hover { color: #fff; }
+.wrap { width: min(1040px, 100% - 40px); margin: 0 auto; }
+.top { display: flex; align-items: center; gap: 22px; padding: 22px 0; }
+.brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 18px; color: var(--ink); text-decoration: none; margin-right: auto; }
+.brand img { width: 28px; height: 28px; }
+.top a:not(.brand) { color: var(--soft); text-decoration: none; font-size: 15px; }
+.top a:not(.brand):hover, .top a.on { color: var(--ink); }
+.top a.on { text-decoration: underline; }
+h1 { font-size: 52px; line-height: 1.05; margin: 40px 0 12px; letter-spacing: -.02em; }
+.lede { font-size: 20px; color: #d6d3e0; margin: 0 0 40px; max-width: 32em; }
+.game { display: grid; grid-template-columns: minmax(0, 340px) minmax(0, 1fr); gap: 40px; align-items: center; border-top: 1px solid var(--rule); padding: 40px 0 56px; }
+.shot { display: block; border-radius: 14px; overflow: hidden; box-shadow: 0 24px 60px rgba(0,0,0,.45), 0 0 0 1px rgba(255,255,255,.08); background: #0e2629; }
+.shot img { display: block; width: 100%; height: auto; aspect-ratio: 638 / 967; }
+h2 { font-size: 32px; margin: 0 0 8px; letter-spacing: -.01em; }
+.game p { color: #d6d3e0; margin: 0 0 16px; max-width: 34em; }
+.facts { list-style: none; padding: 0; margin: 0 0 28px; color: var(--soft); font-size: 15.5px; }
+.facts li { padding: 4px 0; }
+.facts b { color: var(--ink); font-weight: 600; }
+.btn { display: inline-flex; align-items: center; gap: 10px; background: var(--brand); color: #fff; text-decoration: none; font-weight: 600; padding: 12px 22px; border-radius: 6px; }
+.btn:hover { background: var(--brand-dark); color: #fff; }
+.soon { border-top: 1px solid var(--rule); padding: 40px 0; color: var(--soft); }
+footer { border-top: 1px solid var(--rule); padding: 28px 0 48px; font-size: 14.5px; color: var(--soft); }
+footer .wrap { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+footer a { color: var(--soft); }
+@media (max-width: 760px) {
+  .game { grid-template-columns: minmax(0, 1fr); gap: 28px; }
+  .shot { max-width: 360px; }
+  h1 { font-size: 40px; }
+}
+</style>
+</head>
+<body>
+
+<div class="wrap top">
+  <a class="brand" href="/"><img src="/logo-64.png" alt="">Sniddl</a>
+  <a class="on" href="/games" aria-current="page">Games</a>
+  <a href="https://github.com/Eckleon/sniddl">GitHub</a>
+  <a href="https://apps.microsoft.com/detail/9p8kf3jng782?hl=en-US&amp;gl=US">Download</a>
+</div>
+
+<main class="wrap">
+  <h1>Games</h1>
+  <p class="lede">Small free games that run in your browser. Nothing to install, no account.</p>
+
+  <article class="game">
+    <a class="shot" href="/games/sniddl" aria-label="Play Sniddl"><img src="/games/sniddl.png" alt="Round critters with faces piled on a striped cup that balances on a yellow seesaw" width="638" height="967"></a>
+    <div>
+      <h2>Sniddl</h2>
+      <p>An arcade puzzle on a seesaw. Drop round critters into a cup that balances on a pivot. Two of the same kind merge into a bigger one, and the cup tips toward whichever side is heavier.</p>
+      <p>Keep it level: every critter that slides off costs a heart. Lose all three and it's game over.</p>
+      <ul class="facts">
+        <li><b>11 critters</b> to merge, from Pip to the Grand Sniddl</li>
+        <li><b>4 levels</b>: Classic, Ice rink, Windy and Moon</li>
+        <li><b>Combos</b> up to ×5 and stage goals that win back a heart</li>
+        <li><b>High scores for each level</b> with arcade initials, saved on your device</li>
+        <li><b>Mouse, touch or keyboard</b>, on desktop and phone</li>
+      </ul>
+      <a class="btn" href="/games/sniddl">Play Sniddl</a>
+    </div>
+  </article>
+
+  <p class="soon">More games are on the way.</p>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>Sniddl by <a href="https://github.com/Eckleon">Eckleon</a> · <a href="/games">Games</a> · <a href="/privacy">Privacy</a></span>
+    <span>Not affiliated with Twitch, YouTube, Kick or Riot Games.</span>
+  </div>
+</footer>
+
+</body>
+</html>
