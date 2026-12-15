@@ -320,6 +320,8 @@ pub struct Shared {
     pub global_emotes: HashMap<String, EmoteDef>,
     pub cfg: ChatCfg,
     pub conn: Conn,
+    /// The Chaos Keys add-on
+    pub chaos: crate::chaos::Engine,
     was_online: bool,
     last_alert: Option<Instant>,
     next_uid: u64,
@@ -350,6 +352,7 @@ impl Shared {
                 muted_channels: Vec::new(),
             },
             conn: Conn::Connecting,
+            chaos: crate::chaos::Engine::new(),
             was_online: false,
             last_alert: None,
             next_uid: 1,
@@ -482,11 +485,31 @@ impl Shared {
         let body = build_body(&text, m.tag("emotes"), &self.channels[i].emotes, &self.global_emotes);
         let badges = util::parse_badges(m.tag("badges"), months.as_deref());
         let c = ChatIn { login, display, color, badges, time, text, body, msg_id: m.tag("id").map(str::to_string), action, quiet: false };
+        let (bits, who, said) = (m.tag("bits").and_then(|b| b.parse::<f64>().ok()), c.display.clone(), c.text.clone());
         self.add_chat_at(i, c);
         if let Some(u) = self.channels[i].users.get_mut(&m.login()) {
             u.badges = m.tag("badges").map(str::to_string);
             u.months = months;
         }
+        let key = self.channels[i].name.clone();
+        if let Some(bits) = bits {
+            self.chaos_event(&key, crate::chaos::Kind::Bits, bits, &who, &format!("cheered {bits:.0} bits"));
+        } else if let Some((tipper, amount)) = self.chaos.tip(&m.login(), &said) {
+            self.chaos_event(&key, crate::chaos::Kind::Money, amount, &tipper, &format!("tipped {}", crate::chaos::amount_text(amount)));
+        }
+    }
+
+    /// Something a Chaos Keys rule can react to happened in this channel. When a rule matches,
+    /// a line in chat says what it did.
+    pub fn chaos_event(&mut self, key: &str, kind: crate::chaos::Kind, amount: f64, who: &str, what: &str) {
+        use crate::chaos::Outcome;
+        let title = match self.chaos.event(key, kind, amount) {
+            None => return,
+            Some(Outcome::Fired(rule, k)) => format!("🎲 {who} {what} → {rule} ({k})"),
+            Some(Outcome::Cooling(rule, secs)) => format!("⏳ {who} {what}, but {rule} needs {secs}s more to cool down"),
+            Some(Outcome::Busy(rule)) => format!("⏳ {who} {what}, but too many keys are waiting for {rule}"),
+        };
+        self.add_notice(key, title, None, None);
     }
 
     /// Adds a chat message from any platform to the channel with this key.
@@ -661,6 +684,26 @@ impl Shared {
             height: 0.0,
         };
         self.push(i, line);
+
+        use crate::chaos::Kind;
+        let key = self.channels[i].name.clone();
+        let who = m.tag("display-name").or(m.tag("login")).unwrap_or("Someone").to_string();
+        let count = |tag: &str| m.tag(tag).and_then(|v| v.parse::<u32>().ok());
+        match kind {
+            "sub" | "resub" => self.chaos_event(&key, Kind::Sub, 1.0, &who, "subscribed"),
+            "submysterygift" | "subgift" | "anonsubgift" => {
+                let mass = if kind == "submysterygift" { Some(count("msg-param-mass-gift-count").unwrap_or(1)) } else { None };
+                let gifter = m.tag("login").unwrap_or("").to_string();
+                if let Some(n) = self.chaos.gift(&gifter, mass) {
+                    self.chaos_event(&key, Kind::Gift, n as f64, &who, &format!("gifted {n} sub{}", if n == 1 { "" } else { "s" }));
+                }
+            }
+            "raid" => {
+                let n = count("msg-param-viewerCount").unwrap_or(0);
+                self.chaos_event(&key, Kind::Raid, n as f64, &who, &format!("raided with {n}"));
+            }
+            _ => {}
+        }
     }
 
     fn on_roomstate(&mut self, i: usize, m: &IrcMsg) {

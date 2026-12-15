@@ -1,0 +1,469 @@
+//! Chaos Keys, an add-on: Bits, tips, subs, gifted subs and raids in your own chat press a key
+//! in your game ("Joey cheered 500 bits, drop your gun").
+//!
+//! Events come from the chat Sniddl already reads, so there's nothing to sign in to. Keys are
+//! pressed with Windows' ordinary SendInput, the same as any macro tool: nothing is hidden from
+//! a game or its anti-cheat, and a game is free to ignore them.
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Presses waiting their turn. More than this and new ones are dropped, so a burst of
+/// donations can't keep pressing keys for minutes.
+const MAX_QUEUE: usize = 20;
+/// Pause between two presses.
+const GAP: Duration = Duration::from_millis(300);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Kind {
+    Bits,
+    /// Tips announced in chat by a tip bot, and YouTube Super Chats
+    Money,
+    Sub,
+    Gift,
+    Raid,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 5] = [Kind::Bits, Kind::Money, Kind::Sub, Kind::Gift, Kind::Raid];
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Bits => "Bits",
+            Kind::Money => "Tip",
+            Kind::Sub => "Sub",
+            Kind::Gift => "Gift subs",
+            Kind::Raid => "Raid",
+        }
+    }
+    /// What the "at least" number counts; None when there's nothing to count.
+    pub fn unit(self) -> Option<&'static str> {
+        match self {
+            Kind::Bits => Some("bits"),
+            Kind::Money => Some("any currency"),
+            Kind::Sub => None,
+            Kind::Gift => Some("subs"),
+            Kind::Raid => Some("viewers"),
+        }
+    }
+    pub fn default_min(self) -> f64 {
+        match self {
+            Kind::Bits => 100.0,
+            Kind::Money => 5.0,
+            Kind::Sub => 0.0,
+            Kind::Gift => 1.0,
+            Kind::Raid => 10.0,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Rule {
+    pub id: u32,
+    pub on: bool,
+    pub name: String,
+    pub kind: Kind,
+    /// Smallest amount that counts: bits, money, gifted subs or raid viewers.
+    pub min: f64,
+    /// Windows virtual-key code; 0 until a key is picked.
+    pub vk: u16,
+    /// The key's name, for showing.
+    pub key: String,
+    /// Seconds to hold the key down; 0 is a tap.
+    pub hold: f32,
+    /// Seconds before this rule can run again.
+    pub cooldown: u32,
+}
+
+impl Default for Rule {
+    fn default() -> Self {
+        Self { id: 0, on: true, name: "Drop weapon".into(), kind: Kind::Bits, min: 100.0, vk: 0, key: String::new(), hold: 0.0, cooldown: 5 }
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Cfg {
+    pub enabled: bool,
+    /// Channel keys whose events count: your own channel, not every chat you have open.
+    pub channels: Vec<String>,
+    /// Press keys only while a window with this in its title is in front. Empty: any window.
+    pub window: String,
+    /// Chat bots that announce tips ("Joey just tipped $5.00!").
+    pub tip_bots: Vec<String>,
+    pub rules: Vec<Rule>,
+}
+
+impl Default for Cfg {
+    fn default() -> Self {
+        Self { enabled: false, channels: Vec::new(), window: String::new(), tip_bots: vec!["streamelements".into(), "streamlabs".into()], rules: Vec::new() }
+    }
+}
+
+impl Cfg {
+    pub fn add_rule(&mut self) -> u32 {
+        let id = self.rules.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+        let name = if self.rules.is_empty() { "Drop weapon".to_string() } else { format!("Rule {id}") };
+        self.rules.push(Rule { id, name, ..Rule::default() });
+        id
+    }
+}
+
+struct Press {
+    vk: u16,
+    key: String,
+    hold: Duration,
+    delay: Duration,
+    window: String,
+}
+
+/// What happened to an event that reached a rule.
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    /// The key was queued: rule name, key name
+    Fired(String, String),
+    /// The rule ran too recently: rule name, seconds left
+    Cooling(String, u64),
+    /// Too many presses are already waiting
+    Busy(String),
+}
+
+pub struct Engine {
+    pub cfg: Cfg,
+    last: HashMap<u32, Instant>,
+    /// Gifted subs still to arrive one by one after a "gifted N subs" line, per gifter.
+    gifts: HashMap<String, (u32, Instant)>,
+    tx: Option<Sender<Press>>,
+    waiting: Arc<AtomicUsize>,
+    /// The last thing the key presser did, for the settings screen.
+    pub status: Arc<Mutex<String>>,
+}
+
+impl Engine {
+    pub fn new() -> Self {
+        Self { cfg: Cfg::default(), last: HashMap::new(), gifts: HashMap::new(), tx: None, waiting: Arc::new(AtomicUsize::new(0)), status: Arc::new(Mutex::new(String::new())) }
+    }
+
+    /// The rule an event reaches: the one with the biggest "at least" it meets, so a $10 tip
+    /// runs the $10 rule and not the $5 one as well.
+    fn pick(&self, channel: &str, kind: Kind, amount: f64) -> Option<&Rule> {
+        if !self.cfg.enabled || !self.cfg.channels.iter().any(|c| c == channel) {
+            return None;
+        }
+        self.cfg
+            .rules
+            .iter()
+            .filter(|r| r.on && r.kind == kind && r.vk != 0 && (kind == Kind::Sub || amount >= r.min))
+            .max_by(|a, b| a.min.partial_cmp(&b.min).unwrap_or(std::cmp::Ordering::Equal))
+    }
+
+    /// An event happened in a channel. Returns what a matching rule did, if there is one.
+    pub fn event(&mut self, channel: &str, kind: Kind, amount: f64) -> Option<Outcome> {
+        let rule = self.pick(channel, kind, amount)?.clone();
+        let now = Instant::now();
+        if let Some(t) = self.last.get(&rule.id) {
+            let wait = Duration::from_secs(rule.cooldown as u64);
+            if now - *t < wait {
+                return Some(Outcome::Cooling(rule.name, (wait - (now - *t)).as_secs() + 1));
+            }
+        }
+        if !self.queue(&rule, Duration::ZERO) {
+            return Some(Outcome::Busy(rule.name));
+        }
+        self.last.insert(rule.id, now);
+        Some(Outcome::Fired(rule.name, rule.key))
+    }
+
+    /// The Test button: presses the rule's key after a few seconds, time enough to switch to the game.
+    pub fn test(&mut self, rule: &Rule, delay: Duration) {
+        if rule.vk != 0 {
+            self.queue(rule, delay);
+        }
+    }
+
+    fn queue(&mut self, rule: &Rule, delay: Duration) -> bool {
+        if self.waiting.load(Ordering::SeqCst) >= MAX_QUEUE {
+            return false;
+        }
+        let tx = self.tx.get_or_insert_with(|| spawn_presser(self.waiting.clone(), self.status.clone()));
+        let hold = Duration::from_millis((rule.hold.clamp(0.0, 30.0) * 1000.0) as u64);
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        if tx.send(Press { vk: rule.vk, key: rule.key.clone(), hold, delay, window: self.cfg.window.trim().to_lowercase() }).is_err() {
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    /// Twitch says "X is gifting 5 subs" and then lists each gift. Counts the first line as 5
+    /// and returns None for the five that follow; a single gift on its own counts as 1.
+    pub fn gift(&mut self, gifter: &str, mass: Option<u32>) -> Option<u32> {
+        let now = Instant::now();
+        self.gifts.retain(|_, (n, t)| *n > 0 && now - *t < Duration::from_secs(60));
+        match mass {
+            Some(n) => {
+                self.gifts.insert(gifter.to_string(), (n, now));
+                Some(n)
+            }
+            None => match self.gifts.get_mut(gifter) {
+                Some((n, _)) => {
+                    *n -= 1;
+                    None
+                }
+                None => Some(1),
+            },
+        }
+    }
+
+    /// A tip announced by a tip bot: (who tipped, how much).
+    pub fn tip(&self, login: &str, text: &str) -> Option<(String, f64)> {
+        if !self.cfg.tip_bots.iter().any(|b| b.eq_ignore_ascii_case(login)) {
+            return None;
+        }
+        let lower = text.to_lowercase();
+        if !["tipped", "donated", "tip", "donation"].iter().any(|w| lower.contains(w)) {
+            return None;
+        }
+        let amount = money(text)?;
+        // "Joey just tipped $5.00!" or "Thank you @Joey for the donation of $5.00"
+        let name = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '_').to_string();
+        let who = text.split_whitespace().find(|w| w.starts_with('@')).or_else(|| text.split_whitespace().next()).map(name).filter(|n| !n.is_empty()).unwrap_or_else(|| "Someone".into());
+        Some((who, amount))
+    }
+}
+
+/// The first amount of money in a text: "$5.00", "CA$12", "€5,50", "¥500".
+pub fn money(text: &str) -> Option<f64> {
+    let at = text.find(|c: char| "$£€¥₩₹₽".contains(c))?;
+    number(&text[at..])
+}
+
+/// The first number in a text: "5", "5.00", "1,000.50", "5,50".
+pub fn number(text: &str) -> Option<f64> {
+    let start = text.find(|c: char| c.is_ascii_digit())?;
+    let s: String = text[start..].chars().take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',').collect();
+    let s = s.trim_end_matches(['.', ',']);
+    // The last . or , is a decimal point when one or two digits follow it; any other is a thousands mark.
+    let cut = s.rfind(['.', ',']).filter(|i| (1..=2).contains(&(s.len() - i - 1)));
+    let (whole, frac) = match cut {
+        Some(i) => (&s[..i], &s[i + 1..]),
+        None => (s, ""),
+    };
+    let whole: String = whole.chars().filter(char::is_ascii_digit).collect();
+    format!("{whole}.{}", if frac.is_empty() { "0" } else { frac }).parse().ok()
+}
+
+/// 5 -> "5", 5.5 -> "5.50"
+pub fn amount_text(v: f64) -> String {
+    if v.fract().abs() < 0.005 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.2}")
+    }
+}
+
+// ---------- pressing keys ----------
+
+fn spawn_presser(waiting: Arc<AtomicUsize>, status: Arc<Mutex<String>>) -> Sender<Press> {
+    let (tx, rx) = mpsc::channel::<Press>();
+    let _ = std::thread::Builder::new().name("chaos".into()).stack_size(64 * 1024).spawn(move || {
+        while let Ok(p) = rx.recv() {
+            std::thread::sleep(p.delay);
+            let front = foreground_title();
+            let msg = if !p.window.is_empty() && !front.to_lowercase().contains(&p.window) {
+                format!("Skipped {}: “{}” wasn't the window in front.", p.key, p.window)
+            } else if press(p.vk, p.hold) {
+                format!("Pressed {}.", p.key)
+            } else {
+                format!("Windows didn't let Sniddl press {}.", p.key)
+            };
+            *status.lock().unwrap() = msg;
+            waiting.fetch_sub(1, Ordering::SeqCst);
+            std::thread::sleep(GAP);
+        }
+    });
+    tx
+}
+
+fn foreground_title() -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetWindowTextW(GetForegroundWindow(), buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// Presses and releases one key, by scan code, which is what games read.
+fn press(vk: u16, hold: Duration) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC_EX,
+    };
+    let sc = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC_EX) };
+    if sc == 0 {
+        return false;
+    }
+    // Arrows, Insert/Delete, Home/End, Page Up/Down and the right-hand Ctrl and Alt share scan
+    // codes with number-pad keys and are told apart by an "extended" flag.
+    let ext = sc & 0xff00 != 0 || matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x5B | 0x5C | 0x5D | 0x6F | 0x90 | 0xA3 | 0xA5);
+    let send = |up: bool| {
+        let mut flags = KEYEVENTF_SCANCODE;
+        if ext {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if up {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        let input = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: 0, wScan: (sc & 0xff) as u16, dwFlags: flags, time: 0, dwExtraInfo: 0 } } };
+        unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) == 1 }
+    };
+    let down = send(false);
+    std::thread::sleep(hold.max(Duration::from_millis(50)));
+    send(true) && down
+}
+
+// ---------- picking a key ----------
+
+/// The key being held down right now, if any (mouse buttons don't count).
+/// Left/right Shift, Ctrl and Alt are reported as themselves, not as the generic key.
+pub fn key_down() -> Option<u16> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    (0x08u16..=0xFE).filter(|vk| !matches!(vk, 0x10..=0x12)).find(|vk| unsafe { GetAsyncKeyState(*vk as i32) } as u16 & 0x8000 != 0)
+}
+
+pub fn key_name(vk: u16) -> String {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyNameTextW, MapVirtualKeyW, MAPVK_VK_TO_VSC};
+    let fixed = match vk {
+        0x08 => "Backspace",
+        0x09 => "Tab",
+        0x0D => "Enter",
+        0x14 => "Caps Lock",
+        0x1B => "Esc",
+        0x20 => "Space",
+        0x21 => "Page Up",
+        0x22 => "Page Down",
+        0x23 => "End",
+        0x24 => "Home",
+        0x25 => "Left",
+        0x26 => "Up",
+        0x27 => "Right",
+        0x28 => "Down",
+        0x2D => "Insert",
+        0x2E => "Delete",
+        0xA0 => "Left Shift",
+        0xA1 => "Right Shift",
+        0xA2 => "Left Ctrl",
+        0xA3 => "Right Ctrl",
+        0xA4 => "Left Alt",
+        0xA5 => "Right Alt",
+        _ => "",
+    };
+    if !fixed.is_empty() {
+        return fixed.into();
+    }
+    match vk {
+        0x30..=0x39 | 0x41..=0x5A => return (vk as u8 as char).to_string(),
+        0x60..=0x69 => return format!("Num {}", vk - 0x60),
+        0x70..=0x87 => return format!("F{}", vk - 0x6F),
+        _ => {}
+    }
+    let mut buf = [0u16; 64];
+    let n = unsafe {
+        let sc = MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC);
+        GetKeyNameTextW((sc << 16) as i32, buf.as_mut_ptr(), buf.len() as i32)
+    };
+    if n > 0 {
+        String::from_utf16_lossy(&buf[..n as usize])
+    } else {
+        format!("Key {vk}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn engine(rules: &[(u32, Kind, f64, u32)]) -> Engine {
+        let mut e = Engine::new();
+        e.cfg.enabled = true;
+        e.cfg.channels = vec!["me".into()];
+        // nothing in front has this title, so tests never press a real key
+        e.cfg.window = "sniddl-test-no-such-window".into();
+        e.cfg.rules = rules.iter().map(|&(id, kind, min, cooldown)| Rule { id, kind, min, cooldown, vk: 0x47, key: "G".into(), name: format!("r{id}"), ..Rule::default() }).collect();
+        e
+    }
+
+    /// Really presses F24 (a key nothing uses) and checks Windows saw it go down and come back up.
+    /// Run by hand: cargo test presses_a_real_key -- --ignored
+    #[test]
+    #[ignore]
+    fn presses_a_real_key() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        let down = || unsafe { GetAsyncKeyState(0x87) } as u16 & 0x8000 != 0;
+        assert!(!down());
+        let t = std::thread::spawn(|| press(0x87, Duration::from_millis(400)));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(down(), "F24 should be held down");
+        assert!(t.join().unwrap());
+        assert!(!down(), "F24 should be released");
+    }
+
+    #[test]
+    fn numbers() {
+        assert_eq!(money("Joey just tipped $5.00!"), Some(5.0));
+        assert_eq!(money("CA$12"), Some(12.0));
+        assert_eq!(money("€5,50 danke"), Some(5.5));
+        assert_eq!(money("$1,000.50"), Some(1000.5));
+        assert_eq!(money("¥1,000"), Some(1000.0));
+        assert_eq!(money("thanks for 5 bits"), None);
+        assert_eq!(number("Gifted 20 memberships"), Some(20.0));
+        assert_eq!(amount_text(5.0), "5");
+        assert_eq!(amount_text(5.5), "5.50");
+    }
+
+    #[test]
+    fn biggest_rule_wins() {
+        let mut e = engine(&[(1, Kind::Money, 5.0, 0), (2, Kind::Money, 10.0, 0), (3, Kind::Bits, 100.0, 0)]);
+        assert_eq!(e.event("me", Kind::Money, 4.0), None);
+        assert_eq!(e.event("me", Kind::Money, 7.0), Some(Outcome::Fired("r1".into(), "G".into())));
+        assert_eq!(e.event("me", Kind::Money, 25.0), Some(Outcome::Fired("r2".into(), "G".into())));
+        assert_eq!(e.event("me", Kind::Bits, 99.0), None);
+    }
+
+    #[test]
+    fn only_your_channel_and_only_when_on() {
+        let mut e = engine(&[(1, Kind::Bits, 100.0, 0)]);
+        assert_eq!(e.event("someone_else", Kind::Bits, 500.0), None);
+        e.cfg.enabled = false;
+        assert_eq!(e.event("me", Kind::Bits, 500.0), None);
+    }
+
+    #[test]
+    fn cooldown() {
+        let mut e = engine(&[(1, Kind::Bits, 100.0, 30)]);
+        assert!(matches!(e.event("me", Kind::Bits, 100.0), Some(Outcome::Fired(..))));
+        assert!(matches!(e.event("me", Kind::Bits, 100.0), Some(Outcome::Cooling(_, 1..=30))));
+    }
+
+    #[test]
+    fn mass_gifts_count_once() {
+        let mut e = Engine::new();
+        assert_eq!(e.gift("joey", Some(3)), Some(3));
+        assert_eq!(e.gift("joey", None), None);
+        assert_eq!(e.gift("joey", None), None);
+        assert_eq!(e.gift("joey", None), None);
+        assert_eq!(e.gift("joey", None), Some(1));
+        assert_eq!(e.gift("anna", None), Some(1));
+    }
+
+    #[test]
+    fn tips_from_bots_only() {
+        let e = Engine::new();
+        assert_eq!(e.tip("streamelements", "Joey just tipped $5.00 PogChamp"), Some(("Joey".into(), 5.0)));
+        assert_eq!(e.tip("StreamLabs", "Thank you @Joey! for the donation of £10"), Some(("Joey".into(), 10.0)));
+        assert_eq!(e.tip("joey", "Joey just tipped $500.00"), None);
+        assert_eq!(e.tip("streamelements", "the giveaway prize is $50"), None);
+    }
+}

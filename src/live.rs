@@ -649,17 +649,27 @@ fn yt_action(sh: &mut Shared, key: &str, a: &Value, quiet: bool, ids: &mut HashM
             let title = format!("💰 {display} sent a Super {} · {amount}", if sticker { "Sticker" } else { "Chat" });
             let body = r.get("message").map(yt_body).filter(|(t, _)| !t.is_empty());
             sh.add_notice(key, title, body.is_some().then(|| (display.clone(), login.clone(), color)), body);
+            if let (false, Some(v)) = (quiet, crate::chaos::number(&amount)) {
+                sh.chaos_event(key, crate::chaos::Kind::Money, v, &display, &format!("sent {amount}"));
+            }
         } else if let Some(r) = item.get("liveChatMembershipItemRenderer") {
             let (display, login, color) = yt_author(r);
             let what = [runs_text(&r["headerPrimaryText"]), runs_text(&r["headerSubtext"])].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
             let title = format!("⭐ {display}: {}", if what.is_empty() { "new member".to_string() } else { what });
             let body = r.get("message").map(yt_body).filter(|(t, _)| !t.is_empty());
             sh.add_notice(key, title, body.is_some().then(|| (display.clone(), login, color)), body);
+            if !quiet {
+                sh.chaos_event(key, crate::chaos::Kind::Sub, 1.0, &display, "became a member");
+            }
         } else if let Some(r) = item.get("liveChatSponsorshipsGiftPurchaseAnnouncementRenderer") {
             let h = &r["header"]["liveChatSponsorshipsHeaderRenderer"];
             let (display, _, _) = yt_author(h);
             let title = format!("🎁 {display} {}", runs_text(&h["primaryText"]).trim_start_matches(&display).trim());
+            let n = crate::chaos::number(&runs_text(&h["primaryText"])).unwrap_or(1.0);
             sh.add_notice(key, title, None, None);
+            if !quiet {
+                sh.chaos_event(key, crate::chaos::Kind::Gift, n, &display, &format!("gifted {n:.0} membership{}", if n == 1.0 { "" } else { "s" }));
+            }
         }
     } else if let Some(id) = a["markChatItemAsDeletedAction"]["targetItemId"].as_str().or_else(|| a["removeChatItemAction"]["targetItemId"].as_str()) {
         sh.remove_msg(key, id);
@@ -830,16 +840,19 @@ fn kick_event(sh: &mut Shared, key: &str, ev: &str, d: &Value) {
             let u = d["username"].as_str().unwrap_or("Someone");
             let months = d["months"].as_u64().unwrap_or(1);
             sh.add_notice(key, format!("⭐ {u} subscribed{}", if months > 1 { format!(" for {months} months") } else { String::new() }), None, None);
+            sh.chaos_event(key, crate::chaos::Kind::Sub, 1.0, u, "subscribed");
         }
         "App\\Events\\GiftedSubscriptionsEvent" => {
             let u = d["gifter_username"].as_str().unwrap_or("Someone");
             let n = d["gifted_usernames"].as_array().map_or(1, Vec::len);
             sh.add_notice(key, format!("🎁 {u} gifted {n} sub{}", if n == 1 { "" } else { "s" }), None, None);
+            sh.chaos_event(key, crate::chaos::Kind::Gift, n as f64, u, &format!("gifted {n} sub{}", if n == 1 { "" } else { "s" }));
         }
         "App\\Events\\StreamHostEvent" => {
             let u = d["host_username"].as_str().unwrap_or("Someone");
             let n = d["number_viewers"].as_u64().unwrap_or(0);
             sh.add_notice(key, format!("🚀 {u} is hosting with {n} viewers"), None, None);
+            sh.chaos_event(key, crate::chaos::Kind::Raid, n as f64, u, &format!("is hosting with {n}"));
         }
         _ => {}
     }
