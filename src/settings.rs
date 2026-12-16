@@ -31,6 +31,8 @@ pub struct Settings {
     pub overlay_opacity: f32, // background, 0..1
     pub overlay_compact: bool, // hide time and badges
     pub overlay_window: Option<[f32; 4]>,
+    /// The Chaos Keys add-on: donations press keys in your game.
+    pub chaos: crate::chaos::Cfg,
 }
 
 impl Default for Settings {
@@ -60,6 +62,7 @@ impl Default for Settings {
             overlay_opacity: 0.45,
             overlay_compact: true,
             overlay_window: None,
+            chaos: Default::default(),
         }
     }
 }
@@ -86,7 +89,8 @@ fn file() -> PathBuf {
 pub fn load() -> Settings {
     if let Ok(s) = std::fs::read_to_string(file()) {
         // a text editor may have added a byte-order mark
-        if let Ok(v) = serde_json::from_str::<Settings>(s.trim_start_matches('\u{feff}')) {
+        if let Ok(mut v) = serde_json::from_str::<Settings>(s.trim_start_matches('\u{feff}')) {
+            v.chaos.migrate();
             return v;
         }
     }

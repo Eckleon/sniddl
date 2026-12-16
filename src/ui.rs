@@ -95,6 +95,7 @@ enum Action {
     Overlay(bool),
     Lock(bool),
     ToggleChannelSound(String),
+    ChaosTest(crate::chaos::Rule, String),
 }
 
 struct Card {
@@ -160,6 +161,12 @@ pub struct App {
     custom_sounds: Vec<(String, String)>,
     sound_import: Option<Arc<Mutex<Option<Result<String, String>>>>>,
     sound_msg: Option<(String, bool)>, // text, is an error
+    // Chaos Keys add-on: what the key presser did last, and the rule waiting for a key to be
+    // picked (its id, and whether every key has been let go since the click)
+    chaos_status: Arc<Mutex<String>>,
+    chaos_capture: Option<(u32, bool)>,
+    chaos_bots_input: String,
+    chaos_open: bool, // the Chaos Keys panel
 }
 
 const BOLD: &str = "bold";
@@ -195,7 +202,12 @@ impl App {
         let hotkey_hit = Arc::new(AtomicBool::new(false));
         let hotkey_ok = platform::listen_for_hotkey(ctx.clone(), hotkey_hit.clone());
 
+        let chaos_status = shared.lock().unwrap().chaos.status.clone();
         let mut app = Self {
+            chaos_status,
+            chaos_capture: None,
+            chaos_open: cfg!(debug_assertions) && std::env::var_os("SNIDDL_OPEN_CHAOS").is_some(),
+            chaos_bots_input: settings.chaos.tip_bots.join(", "),
             shared: shared.clone(),
             images,
             irc,
@@ -300,6 +312,7 @@ impl App {
             softer: s.sound_softer,
             muted_channels: s.muted_channels.clone(),
         };
+        sh.chaos.cfg = s.chaos.clone();
         if std::mem::take(&mut self.need_rehl) {
             sh.rehighlight();
         }
@@ -381,6 +394,10 @@ impl App {
                 self.cfg_dirty = true;
             }
             Action::Lock(on) => self.set_locked(sh, on),
+            Action::ChaosTest(rule, window) => {
+                *self.chaos_status.lock().unwrap() = format!("Pressing {} in 3 seconds. Switch to your game…", rule.key);
+                sh.chaos.test(&rule, &window, Duration::from_secs(3));
+            }
         }
     }
 
@@ -626,11 +643,13 @@ impl App {
             let c = i.modifiers.command;
             (i.key_pressed(Key::Escape), c && i.key_pressed(Key::F), c && i.key_pressed(Key::T), NUMS.iter().position(|k| c && i.key_pressed(*k)))
         });
-        if esc {
+        // while a Chaos Keys rule waits for its key, Esc only cancels that
+        if esc && self.chaos_capture.is_none() {
             if self.card.is_some() {
                 self.card = None;
-            } else if self.drawer {
+            } else if self.drawer || self.chaos_open {
                 self.drawer = false;
+                self.chaos_open = false;
             } else if self.add_open {
                 self.add_open = false;
             } else if self.search_open {
@@ -668,7 +687,7 @@ impl App {
                     if ui.available_width() > 560.0 {
                         ui.label(RichText::new("Sniddl").family(bold()).size(16.0));
                     }
-                    let tabs_w = (ui.available_width() - 6.0 * 34.0).max(30.0);
+                    let tabs_w = (ui.available_width() - 7.0 * 34.0).max(30.0);
                     ui.allocate_ui_with_layout(vec2(tabs_w, 30.0), Layout::left_to_right(Align::Center), |ui| {
                         ScrollArea::horizontal()
                             .id_salt("tabs")
@@ -686,6 +705,13 @@ impl App {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if icon_btn(ui, &p, "⚙", self.drawer, "Settings").clicked() {
                             self.drawer = !self.drawer;
+                            self.chaos_open = false;
+                        }
+                        let chaos_on = self.settings.chaos.enabled;
+                        let tip = if chaos_on { "Chaos Keys is on: donations press keys in your game" } else { "Chaos Keys: let donations press a key in your game" };
+                        if icon_btn(ui, &p, "🎲", self.chaos_open || chaos_on, tip).clicked() {
+                            self.chaos_open = !self.chaos_open;
+                            self.drawer = false;
                         }
                         if icon_btn(ui, &p, "🎮", false, "Game overlay: a small see-through chat on top of your game (Ctrl+Shift+O)").clicked() {
                             self.actions.push(Action::Overlay(true));
@@ -1496,8 +1522,13 @@ impl App {
     // ---------- settings drawer ----------
 
     fn drawer_ui(&mut self, ctx: &Context) {
-        if !self.drawer {
+        if !self.drawer && !self.chaos_open {
+            self.chaos_capture = None;
             return;
+        }
+        let chaos = self.chaos_open && !self.drawer;
+        if !chaos {
+            self.chaos_capture = None;
         }
         let p = self.pal;
         let screen = ctx.screen_rect();
@@ -1506,6 +1537,7 @@ impl App {
             ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(if p.light { 60 } else { 110 }));
             if resp.clicked() {
                 self.drawer = false;
+                self.chaos_open = false;
             }
         });
         let w = 360.0f32.min(screen.width() - 12.0);
@@ -1514,15 +1546,16 @@ impl App {
                 ui.set_width(w - 32.0);
                 ui.set_height(screen.height() - 24.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Settings").family(bold()).size(17.0));
+                    ui.label(RichText::new(if chaos { "🎲  Chaos Keys" } else { "Settings" }).family(bold()).size(17.0));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.add(Button::new("✕").frame(false)).on_hover_text("Close (Esc)").clicked() {
                             self.drawer = false;
+                            self.chaos_open = false;
                         }
                     });
                 });
                 ui.add_space(4.0);
-                ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.settings_body(ui));
+                ScrollArea::vertical().id_salt(chaos).auto_shrink([false, false]).show(ui, |ui| if chaos { self.chaos_ui(ui) } else { self.settings_body(ui) });
             });
         });
     }
@@ -1610,6 +1643,223 @@ impl App {
         }
     }
 
+    /// The Chaos Keys panel: games, each with rules that press a key when someone donates.
+    fn chaos_ui(&mut self, ui: &mut Ui) {
+        use crate::chaos::{self, Kind};
+        let p = &self.pal.clone();
+        let warn = rgb(0xf59e0b);
+        ui.set_max_width(ui.available_width() - 12.0); // keep clear of the scroll bar
+        let before = self.settings.chaos.clone();
+        let mut cfg = before.clone();
+        let mut test = None;
+
+        // A rule is waiting for its key: take the first key pressed once every key has been let go.
+        if let Some((id, armed)) = self.chaos_capture {
+            ui.ctx().request_repaint();
+            let sel = cfg.selected;
+            let rule = cfg.games.iter_mut().find(|g| g.id == sel).and_then(|g| g.rules.iter_mut().find(|r| r.id == id));
+            match (rule, armed, chaos::key_down()) {
+                (None, ..) => self.chaos_capture = None,
+                (_, false, None) => self.chaos_capture = Some((id, true)),
+                (_, true, Some(0x1B)) => self.chaos_capture = None,
+                (Some(r), true, Some(vk)) => {
+                    r.vk = vk;
+                    r.key = chaos::key_name(vk);
+                    self.chaos_capture = None;
+                }
+                _ => {}
+            }
+        }
+
+        Frame::new().fill(p.panel2).corner_radius(10).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(if cfg.enabled { "Chaos Keys is on" } else { "Chaos Keys is off" }).family(bold()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.checkbox(&mut cfg.enabled, "On");
+                });
+            });
+            hint(ui, p, "Bits, tips, subs and raids in your chat press a key in your game. Like: 500 bits makes you drop your weapon.");
+        });
+
+        section(ui, p, "YOUR CHANNEL");
+        let mut names: Vec<String> = self.settings.open.iter().filter(|n| *n != ALL_KEY).cloned().collect();
+        names.extend(cfg.channels.iter().filter(|c| !self.settings.open.contains(c)).cloned());
+        if names.is_empty() {
+            ui.label(RichText::new("Open your own channel's chat first, then pick it here.").small().color(warn));
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for n in &names {
+                    let label = format!("{} {}", Platform::of(n).glyph(), short_name(n));
+                    if ui.add(Button::new(label).selected(cfg.channels.contains(n))).clicked() {
+                        toggle(&mut cfg.channels, n);
+                    }
+                }
+            });
+            if cfg.channels.is_empty() {
+                ui.label(RichText::new("Pick your channel. Nothing is pressed until you do.").small().color(warn));
+            } else {
+                hint(ui, p, "Only donations in the picked chat press keys.");
+            }
+        }
+
+        section(ui, p, "GAMES");
+        let mut select = None;
+        let mut add_game = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for g in &cfg.games {
+                let name = if g.name.trim().is_empty() { "Untitled" } else { g.name.trim() };
+                let b = Button::new(format!("🎮 {name}")).selected(g.id == cfg.selected).min_size(vec2(0.0, 28.0));
+                if ui.add(b).on_hover_text(format!("{} rule{}", g.rules.len(), if g.rules.len() == 1 { "" } else { "s" })).clicked() {
+                    select = Some(g.id);
+                }
+            }
+            if ui.add(Button::new("+ Add a game").min_size(vec2(0.0, 28.0))).clicked() {
+                add_game = true;
+            }
+        });
+        if let Some(id) = select {
+            cfg.selected = id;
+            self.chaos_capture = None;
+        }
+        if add_game {
+            cfg.add_game();
+            self.chaos_capture = None;
+        }
+        if cfg.games.is_empty() {
+            hint(ui, p, "Add a game, like Valorant, Minecraft or Rust. Each one keeps its own rules and keys.");
+        } else if cfg.games.len() > 1 {
+            hint(ui, p, "The picked game's rules run. A game with a window title set takes over by itself while it's in front.");
+        }
+
+        let sel = cfg.selected;
+        let mut delete_game = false;
+        if let Some(game) = cfg.games.iter_mut().find(|g| g.id == sel) {
+            ui.add_space(8.0);
+            row(ui, "Name", |ui| {
+                ui.add(TextEdit::singleline(&mut game.name).hint_text("Game name").desired_width(210.0));
+            });
+            row(ui, "Window title", |ui| {
+                ui.add(TextEdit::singleline(&mut game.window).hint_text("Any window").desired_width(210.0)).on_hover_text(
+                    "Part of the game's window title, like VALORANT.\nWith it set, keys are pressed only while that window is in front, so a donation can't type into Discord or your browser.",
+                );
+            });
+
+            let mut delete = None;
+            for rule in &mut game.rules {
+                ui.add_space(6.0);
+                Frame::new().fill(p.bg).stroke(Stroke::new(1.0f32, p.border)).corner_radius(10).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut rule.on, "").on_hover_text("Turn this rule on or off");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(Button::new("✕").frame(false)).on_hover_text("Delete this rule").clicked() {
+                                delete = Some(rule.id);
+                            }
+                            ui.add(TextEdit::singleline(&mut rule.name).hint_text("What happens").desired_width(f32::INFINITY));
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("When").color(p.muted));
+                        egui::ComboBox::from_id_salt(("chaos-kind", sel, rule.id)).selected_text(rule.kind.label()).width(92.0).show_ui(ui, |ui| {
+                            for k in Kind::ALL {
+                                if ui.selectable_value(&mut rule.kind, k, k.label()).changed() {
+                                    rule.min = k.default_min();
+                                }
+                            }
+                        });
+                        if let Some(unit) = rule.kind.unit() {
+                            ui.label(RichText::new("≥").color(p.muted)).on_hover_text("At least this much");
+                            let decimals = if rule.kind == Kind::Money { 2 } else { 0 };
+                            ui.add(egui::DragValue::new(&mut rule.min).range(0.0..=1_000_000.0).speed(1.0).max_decimals(decimals));
+                            ui.label(RichText::new(unit).color(p.muted));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Press").color(p.muted));
+                        let picking = self.chaos_capture.is_some_and(|(id, _)| id == rule.id);
+                        let label = if picking {
+                            "Press a key…".to_string()
+                        } else if rule.vk == 0 {
+                            "Pick a key".to_string()
+                        } else {
+                            rule.key.clone()
+                        };
+                        let mut b = Button::new(RichText::new(label).family(bold())).min_size(vec2(84.0, 26.0)).selected(picking);
+                        if rule.vk == 0 && !picking {
+                            b = b.stroke(Stroke::new(1.0f32, warn));
+                        }
+                        if ui.add(b).on_hover_text("Click, then press the key your game uses. Esc cancels.").clicked() {
+                            self.chaos_capture = if picking { None } else { Some((rule.id, false)) };
+                        }
+                        ui.label(RichText::new("hold").color(p.muted));
+                        ui.add(egui::DragValue::new(&mut rule.hold).range(0.0..=30.0).speed(0.1).max_decimals(1).suffix(" s"))
+                            .on_hover_text("How long the key is held down. 0 is a quick tap.");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Cooldown").color(p.muted));
+                        ui.add(egui::DragValue::new(&mut rule.cooldown).range(0..=3600).speed(1.0).suffix(" s"))
+                            .on_hover_text("How long before this rule can run again. Donations in between show in chat but press nothing.");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add_enabled(rule.vk != 0, Button::new("Test in 3s")).on_hover_text("Presses the key 3 seconds from now, so you have time to switch to your game.").clicked() {
+                                test = Some((rule.clone(), game.window.clone()));
+                            }
+                        });
+                    });
+                });
+            }
+            if let Some(id) = delete {
+                game.rules.retain(|r| r.id != id);
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.add(Button::new("+ Add a rule").min_size(vec2(0.0, 28.0))).clicked() {
+                    let id = game.add_rule();
+                    self.chaos_capture = Some((id, false));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let r = ui.add(Button::new(RichText::new("Delete game").color(p.muted)).frame(false)).on_hover_text("Double-click to delete this game and its rules.");
+                    if r.double_clicked() {
+                        delete_game = true;
+                    }
+                });
+            });
+            if game.rules.len() > 1 {
+                hint(ui, p, "When a donation is big enough for several rules of one kind, only the biggest runs.");
+            }
+            let status = self.chaos_status.lock().unwrap().clone();
+            if !status.is_empty() {
+                hint(ui, p, &status);
+            }
+        }
+        if delete_game {
+            cfg.games.retain(|g| g.id != sel);
+            cfg.selected = cfg.games.first().map_or(0, |g| g.id);
+            self.chaos_capture = None;
+        }
+
+        section(ui, p, "TIP BOTS");
+        let r = ui
+            .add(TextEdit::singleline(&mut self.chaos_bots_input).hint_text("streamelements, streamlabs").desired_width(f32::INFINITY))
+            .on_hover_text("Money tips count when one of these bots announces them in your chat, like “Joey just tipped $5.00!”. Amounts are read as plain numbers, whatever the currency.");
+        if r.changed() {
+            cfg.tip_bots = self.chaos_bots_input.split(',').filter_map(util::normalize).collect();
+        }
+        ui.add_space(8.0);
+        hint(ui, p, "Keys are pressed the ordinary Windows way. Games with anti-cheat may ignore them, and some forbid tools like this: check your game's rules first.");
+        ui.add_space(20.0);
+
+        if let Some((rule, window)) = test {
+            self.actions.push(Action::ChaosTest(rule, window));
+        }
+        if cfg != before {
+            self.settings.chaos = cfg;
+            self.cfg_dirty = true;
+        }
+    }
+
     fn settings_body(&mut self, ui: &mut Ui) {
         let p = self.pal;
         let ctx = ui.ctx().clone();
@@ -1683,6 +1933,15 @@ impl App {
         } else {
             hint(ui, &p, "Ctrl+Shift+O is taken by another app. Use the 🔒 button instead.");
         }
+
+        section(ui, &p, "ADD-ONS");
+        row(ui, "🎲  Chaos Keys", |ui| {
+            if ui.button("Open").on_hover_text("Donations press a key in your game. It has its own 🎲 button at the top.").clicked() {
+                self.drawer = false;
+                self.chaos_open = true;
+            }
+            ui.label(RichText::new(if self.settings.chaos.enabled { "On" } else { "Off" }).small().color(p.muted));
+        });
 
         section(ui, &p, "SOUNDS");
         row(ui, "Play for", |ui| {
@@ -1911,6 +2170,9 @@ impl eframe::App for App {
         if overlay {
             self.overlay_controls(ctx, &sh);
         } else {
+            if self.chaos_open {
+                ctx.request_repaint_after(Duration::from_secs(1)); // show what the key presser did
+            }
             if self.drawer {
                 self.live = sh.active.clone().and_then(|a| sh.idx(&a)).map(|i| {
                     let ch = &mut sh.channels[i];
