@@ -73,15 +73,46 @@ pub struct Rule {
     pub vk: u16,
     /// The key's name, for showing.
     pub key: String,
+    /// More keys or mouse buttons pressed together with the first: "C + Left click".
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub more: Vec<Extra>,
+    /// With more than one key: press them one after another ("E, then Left click") instead of
+    /// all together.
+    pub then: bool,
+    /// Seconds to wait between one key and the next when they're pressed one after another.
+    pub gap: f32,
     /// Seconds to hold the key down; 0 is a tap.
     pub hold: f32,
     /// Seconds before this rule can run again.
     pub cooldown: u32,
 }
 
+/// One more key in a rule's combo.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Extra {
+    pub vk: u16,
+    pub key: String,
+}
+
+/// Most keys and buttons one rule presses together.
+pub const MAX_COMBO: usize = 4;
+
+impl Rule {
+    /// Everything this rule presses, in order.
+    pub fn keys(&self) -> Vec<u16> {
+        std::iter::once(self.vk).chain(self.more.iter().map(|e| e.vk)).filter(|vk| *vk != 0).take(MAX_COMBO).collect()
+    }
+    /// "G", "C + Left click", or "E → Left click"
+    pub fn label(&self) -> String {
+        let sep = if self.then { " → " } else { " + " };
+        std::iter::once((self.vk, &self.key)).chain(self.more.iter().map(|e| (e.vk, &e.key))).filter(|(vk, _)| *vk != 0).take(MAX_COMBO).map(|(_, k)| k.as_str()).collect::<Vec<_>>().join(sep)
+    }
+}
+
 impl Default for Rule {
     fn default() -> Self {
-        Self { id: 0, on: true, name: "Drop weapon".into(), kind: Kind::Bits, min: 100.0, vk: 0, key: String::new(), hold: 0.0, cooldown: 5 }
+        Self { id: 0, on: true, name: "Drop weapon".into(), kind: Kind::Bits, min: 100.0, vk: 0, key: String::new(), more: Vec::new(), then: false, gap: 0.3, hold: 0.0, cooldown: 5 }
     }
 }
 
@@ -167,7 +198,9 @@ impl Cfg {
 }
 
 struct Press {
-    vk: u16,
+    keys: Vec<u16>,
+    /// Some: one after another, with this wait in between. None: all together.
+    gap: Option<Duration>,
     key: String,
     hold: Duration,
     delay: Duration,
@@ -239,7 +272,7 @@ impl Engine {
             return Some(Outcome::Busy(rule.name));
         }
         self.last.insert((gid, rule.id), now);
-        Some(Outcome::Fired(rule.name, rule.key))
+        Some(Outcome::Fired(rule.name.clone(), rule.label()))
     }
 
     /// The Test button: presses the rule's key after a few seconds, time enough to switch to the game.
@@ -256,7 +289,7 @@ impl Engine {
         let tx = self.tx.get_or_insert_with(|| spawn_presser(self.waiting.clone(), self.status.clone()));
         let hold = Duration::from_millis((rule.hold.clamp(0.0, 30.0) * 1000.0) as u64);
         self.waiting.fetch_add(1, Ordering::SeqCst);
-        if tx.send(Press { vk: rule.vk, key: rule.key.clone(), hold, delay, window: window.trim().to_lowercase() }).is_err() {
+        if tx.send(Press { keys: rule.keys(), gap: rule.then.then(|| Duration::from_millis((rule.gap.clamp(0.0, 10.0) * 1000.0) as u64)), key: rule.label(), hold, delay, window: window.trim().to_lowercase() }).is_err() {
             self.waiting.fetch_sub(1, Ordering::SeqCst);
             return false;
         }
@@ -340,7 +373,7 @@ fn spawn_presser(waiting: Arc<AtomicUsize>, status: Arc<Mutex<String>>) -> Sende
             let front = foreground_title();
             let msg = if !p.window.is_empty() && !front.to_lowercase().contains(&p.window) {
                 format!("Skipped {}: “{}” wasn't the window in front.", p.key, p.window)
-            } else if press(p.vk, p.hold) {
+            } else if press(&p.keys, p.hold, p.gap) {
                 format!("Pressed {}.", p.key)
             } else {
                 format!("Windows didn't let Sniddl press {}.", p.key)
@@ -363,14 +396,14 @@ fn foreground_title() -> String {
 /// The mouse buttons a rule can press instead of a key: (virtual-key code, name).
 pub const MOUSE: [(u16, &str); 5] = [(0x01, "Left click"), (0x02, "Right click"), (0x04, "Middle click"), (0x05, "Mouse 4"), (0x06, "Mouse 5")];
 
-/// Presses and releases one mouse button where the pointer is.
-fn click(vk: u16, hold: Duration) -> bool {
+/// Pushes one mouse button down, or lets it go, where the pointer is.
+fn send_button(vk: u16, up: bool) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN,
         MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
     };
     // (button down, button up, which side button)
-    let (down, up, data) = match vk {
+    let (down, release, data) = match vk {
         0x01 => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
         0x02 => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
         0x04 => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
@@ -378,22 +411,18 @@ fn click(vk: u16, hold: Duration) -> bool {
         0x06 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 2),
         _ => return false,
     };
-    let send = |flags: u32| {
-        let input = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: data, dwFlags: flags, time: 0, dwExtraInfo: 0 } } };
-        unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) == 1 }
-    };
-    let ok = send(down);
-    std::thread::sleep(hold.max(Duration::from_millis(50)));
-    send(up) && ok
+    let flags = if up { release } else { down };
+    let input = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: data, dwFlags: flags, time: 0, dwExtraInfo: 0 } } };
+    unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) == 1 }
 }
 
-/// Presses and releases one key, by scan code, which is what games read. Mouse buttons click.
-fn press(vk: u16, hold: Duration) -> bool {
+/// Pushes one key down, or lets it go, by scan code, which is what games read.
+fn send_key(vk: u16, up: bool) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC_EX,
     };
     if MOUSE.iter().any(|(m, _)| *m == vk) {
-        return click(vk, hold);
+        return send_button(vk, up);
     }
     let sc = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC_EX) };
     if sc == 0 {
@@ -402,20 +431,42 @@ fn press(vk: u16, hold: Duration) -> bool {
     // Arrows, Insert/Delete, Home/End, Page Up/Down and the right-hand Ctrl and Alt share scan
     // codes with number-pad keys and are told apart by an "extended" flag.
     let ext = sc & 0xff00 != 0 || matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x5B | 0x5C | 0x5D | 0x6F | 0x90 | 0xA3 | 0xA5);
-    let send = |up: bool| {
-        let mut flags = KEYEVENTF_SCANCODE;
-        if ext {
-            flags |= KEYEVENTF_EXTENDEDKEY;
+    let mut flags = KEYEVENTF_SCANCODE;
+    if ext {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    let input = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: 0, wScan: (sc & 0xff) as u16, dwFlags: flags, time: 0, dwExtraInfo: 0 } } };
+    unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) == 1 }
+}
+
+/// Presses keys and mouse buttons. With a gap, one after another, each held and let go before
+/// the next: E, wait, Left click. Without one, together: each goes down in order, they're held,
+/// then let go in reverse, the way a person presses C + Left click.
+fn press(keys: &[u16], hold: Duration, gap: Option<Duration>) -> bool {
+    let mut ok = !keys.is_empty();
+    if let Some(gap) = gap {
+        for (i, vk) in keys.iter().enumerate() {
+            if i > 0 {
+                std::thread::sleep(gap);
+            }
+            ok &= send_key(*vk, false);
+            std::thread::sleep(hold.max(Duration::from_millis(50)));
+            ok &= send_key(*vk, true);
         }
-        if up {
-            flags |= KEYEVENTF_KEYUP;
-        }
-        let input = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: 0, wScan: (sc & 0xff) as u16, dwFlags: flags, time: 0, dwExtraInfo: 0 } } };
-        unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) == 1 }
-    };
-    let down = send(false);
+        return ok;
+    }
+    for vk in keys {
+        ok &= send_key(*vk, false);
+        std::thread::sleep(Duration::from_millis(15));
+    }
     std::thread::sleep(hold.max(Duration::from_millis(50)));
-    send(true) && down
+    for vk in keys.iter().rev() {
+        ok &= send_key(*vk, true); // always let go, even if something failed
+    }
+    ok
 }
 
 // ---------- picking a key ----------
@@ -534,9 +585,10 @@ mod tests {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
         let down = || unsafe { GetAsyncKeyState(0x87) } as u16 & 0x8000 != 0;
         assert!(!down());
-        let t = std::thread::spawn(|| press(0x87, Duration::from_millis(400)));
+        let t = std::thread::spawn(|| press(&[0x87, 0x86], Duration::from_millis(400), None));
         std::thread::sleep(Duration::from_millis(200));
         assert!(down(), "F24 should be held down");
+        assert!(unsafe { GetAsyncKeyState(0x86) } as u16 & 0x8000 != 0, "F23 should be held down with it");
         assert!(t.join().unwrap());
         assert!(!down(), "F24 should be released");
     }
@@ -546,7 +598,38 @@ mod tests {
         assert_eq!(key_name(0x01), "Left click");
         assert_eq!(key_name(0x02), "Right click");
         assert_eq!(key_name(0x47), "G");
-        assert!(!click(0x47, Duration::ZERO)); // not a mouse button: nothing is sent
+        assert!(!send_button(0x47, false)); // not a mouse button: nothing is sent
+    }
+
+    /// Really presses F23 then F24, one after another, and checks they were never down together.
+    /// Run by hand: cargo test presses_one_after_another -- --ignored
+    #[test]
+    #[ignore]
+    fn presses_one_after_another() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0;
+        let t = std::thread::spawn(|| press(&[0x86, 0x87], Duration::from_millis(300), Some(Duration::from_millis(300))));
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(down(0x86) && !down(0x87), "first F23 alone");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!down(0x86) && !down(0x87), "then the wait, nothing held");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!down(0x86) && down(0x87), "then F24 alone");
+        assert!(t.join().unwrap());
+        assert!(!down(0x86) && !down(0x87));
+    }
+
+    #[test]
+    fn combos() {
+        let mut r = Rule { vk: 0x43, key: "C".into(), ..Rule::default() };
+        assert_eq!((r.keys(), r.label()), (vec![0x43], "C".to_string()));
+        r.more = vec![Extra { vk: 0x01, key: "Left click".into() }, Extra::default()]; // an empty slot is skipped
+        assert_eq!((r.keys(), r.label()), (vec![0x43, 0x01], "C + Left click".to_string()));
+        r.then = true;
+        assert_eq!(r.label(), "C → Left click");
+        // rules saved before combos load unchanged, and a rule without one saves no "more"
+        let old: Rule = serde_json::from_str(r#"{"id":1,"name":"Drop weapon","kind":"bits","min":10,"vk":71,"key":"G"}"#).unwrap();
+        assert!(old.more.is_empty() && !serde_json::to_string(&old).unwrap().contains("more"));
     }
 
     #[test]

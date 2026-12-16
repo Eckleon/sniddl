@@ -162,9 +162,9 @@ pub struct App {
     sound_import: Option<Arc<Mutex<Option<Result<String, String>>>>>,
     sound_msg: Option<(String, bool)>, // text, is an error
     // Chaos Keys add-on: what the key presser did last, and the rule waiting for a key to be
-    // picked (its id, and whether every key has been let go since the click)
+    // picked (its id, which key of its combo, and whether every key has been let go since the click)
     chaos_status: Arc<Mutex<String>>,
-    chaos_capture: Option<(u32, bool)>,
+    chaos_capture: Option<(u32, usize, bool)>,
     chaos_bots_input: String,
     chaos_open: bool, // the Chaos Keys panel
 }
@@ -395,7 +395,7 @@ impl App {
             }
             Action::Lock(on) => self.set_locked(sh, on),
             Action::ChaosTest(rule, window) => {
-                *self.chaos_status.lock().unwrap() = format!("Pressing {} in 3 seconds. Switch to your game…", rule.key);
+                *self.chaos_status.lock().unwrap() = format!("Pressing {} in 3 seconds. Switch to your game…", rule.label());
                 sh.chaos.test(&rule, &window, Duration::from_secs(3));
             }
         }
@@ -1654,17 +1654,21 @@ impl App {
         let mut test = None;
 
         // A rule is waiting for its key: take the first key pressed once every key has been let go.
-        if let Some((id, armed)) = self.chaos_capture {
+        if let Some((id, slot, armed)) = self.chaos_capture {
             ui.ctx().request_repaint();
             let sel = cfg.selected;
-            let rule = cfg.games.iter_mut().find(|g| g.id == sel).and_then(|g| g.rules.iter_mut().find(|r| r.id == id));
+            let rule = cfg.games.iter_mut().find(|g| g.id == sel).and_then(|g| g.rules.iter_mut().find(|r| r.id == id)).filter(|r| slot <= r.more.len());
             match (rule, armed, chaos::key_down()) {
                 (None, ..) => self.chaos_capture = None,
-                (_, false, None) => self.chaos_capture = Some((id, true)),
+                (_, false, None) => self.chaos_capture = Some((id, slot, true)),
                 (_, true, Some(0x1B)) => self.chaos_capture = None,
                 (Some(r), true, Some(vk)) => {
-                    r.vk = vk;
-                    r.key = chaos::key_name(vk);
+                    if slot == 0 {
+                        r.vk = vk;
+                        r.key = chaos::key_name(vk);
+                    } else {
+                        r.more[slot - 1] = chaos::Extra { vk, key: chaos::key_name(vk) };
+                    }
                     self.chaos_capture = None;
                 }
                 _ => {}
@@ -1777,38 +1781,87 @@ impl App {
                             ui.label(RichText::new(unit).color(p.muted));
                         }
                     });
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Press").color(p.muted));
-                        let picking = self.chaos_capture.is_some_and(|(id, _)| id == rule.id);
-                        let label = if picking {
-                            "Press a key…".to_string()
-                        } else if rule.vk == 0 {
-                            "Pick a key".to_string()
-                        } else {
-                            rule.key.clone()
-                        };
-                        let mut b = Button::new(RichText::new(label).family(bold())).min_size(vec2(84.0, 26.0)).selected(picking);
-                        if rule.vk == 0 && !picking {
-                            b = b.stroke(Stroke::new(1.0f32, warn));
-                        }
-                        if ui.add(b).on_hover_text("Click, then press the key your game uses. Esc cancels.").clicked() {
-                            self.chaos_capture = if picking { None } else { Some((rule.id, false)) };
-                        }
-                        ui.menu_button("🖱", |ui| {
-                            for (vk, name) in chaos::MOUSE {
-                                if ui.button(name).clicked() {
-                                    rule.vk = vk;
-                                    rule.key = name.to_string();
-                                    self.chaos_capture = None;
-                                    ui.close_menu();
+                        // the first key, then any pressed together with it: C + Left click
+                        let slots = 1 + rule.more.len();
+                        let mut remove = None;
+                        for slot in 0..slots {
+                            if slot > 0 {
+                                let (mark, tip) = if rule.then {
+                                    ("→", "One after another: each is pressed and let go before the next.\nClick to press them all together instead.")
+                                } else {
+                                    ("+", "Together: all held down at once.\nClick to press them one after another instead, like E, then Left click.")
+                                };
+                                if ui.add(Button::new(RichText::new(mark).family(bold())).min_size(vec2(22.0, 22.0))).on_hover_text(tip).clicked() {
+                                    rule.then = !rule.then;
                                 }
                             }
-                        })
-                        .response
-                        .on_hover_text("Press a mouse button instead: left click, right click…");
+                            let (vk, name) = if slot == 0 { (rule.vk, rule.key.clone()) } else { (rule.more[slot - 1].vk, rule.more[slot - 1].key.clone()) };
+                            let picking = self.chaos_capture.is_some_and(|(id, s, _)| id == rule.id && s == slot);
+                            let text = if picking {
+                                RichText::new("Press a key…").family(bold()).color(p.accent)
+                            } else if vk == 0 {
+                                RichText::new("Pick a key").family(bold()).color(warn)
+                            } else {
+                                RichText::new(name).family(bold())
+                            };
+                            let rule_id = rule.id;
+                            let mut set = None;
+                            ui.menu_button(text, |ui| {
+                                if ui.button("⌨  Press a key…").clicked() {
+                                    self.chaos_capture = Some((rule_id, slot, false));
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                for (m, n) in chaos::MOUSE {
+                                    if ui.button(format!("🖱  {n}")).clicked() {
+                                        set = Some(chaos::Extra { vk: m, key: n.to_string() });
+                                        ui.close_menu();
+                                    }
+                                }
+                                if slot > 0 {
+                                    ui.separator();
+                                    if ui.button("Remove").clicked() {
+                                        remove = Some(slot - 1);
+                                        ui.close_menu();
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text("Click to pick a key or a mouse button.");
+                            if let Some(e) = set {
+                                if slot == 0 {
+                                    rule.vk = e.vk;
+                                    rule.key = e.key;
+                                } else {
+                                    rule.more[slot - 1] = e;
+                                }
+                                self.chaos_capture = None;
+                            }
+                        }
+                        if let Some(i) = remove {
+                            rule.more.remove(i);
+                            self.chaos_capture = None;
+                        }
+                        if rule.vk != 0 && slots < chaos::MAX_COMBO {
+                            let r = ui.add(Button::new("Add").min_size(vec2(0.0, 22.0))).on_hover_text("Add another key or mouse button to this rule: together (C + Left click) or one after another (E → Left click).");
+                            if r.clicked() {
+                                rule.more.push(chaos::Extra::default());
+                                self.chaos_capture = None;
+                            }
+                        }
+                        if slots > 1 {
+                            ui.end_row(); // keep "wait" and "hold" beside their numbers
+                        }
+                        if rule.then && slots > 1 {
+                            ui.label(RichText::new("wait").color(p.muted));
+                            ui.add(egui::DragValue::new(&mut rule.gap).range(0.0..=10.0).speed(0.05).max_decimals(2).suffix(" s"))
+                                .on_hover_text("How long to wait between one press and the next. Give the game time to react, like pulling out a grenade before throwing it.");
+                        }
                         ui.label(RichText::new("hold").color(p.muted));
                         ui.add(egui::DragValue::new(&mut rule.hold).range(0.0..=30.0).speed(0.1).max_decimals(1).suffix(" s"))
-                            .on_hover_text("How long the key or mouse button is held down. 0 is a quick tap or click.");
+                            .on_hover_text("How long the keys and mouse buttons are held down. 0 is a quick tap or click.");
                     });
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Cooldown").color(p.muted));
@@ -1829,7 +1882,7 @@ impl App {
             ui.horizontal(|ui| {
                 if ui.add(Button::new("+ Add a rule").min_size(vec2(0.0, 28.0))).clicked() {
                     let id = game.add_rule();
-                    self.chaos_capture = Some((id, false));
+                    self.chaos_capture = Some((id, 0, false));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let r = ui.add(Button::new(RichText::new("Delete game").color(p.muted)).frame(false)).on_hover_text("Double-click to delete this game and its rules.");
