@@ -496,6 +496,10 @@ impl Shared {
             self.chaos_event(&key, crate::chaos::Kind::Bits, bits, &who, &format!("cheered {bits:.0} bits"));
         } else if let Some((tipper, amount)) = self.chaos.tip(&m.login(), &said) {
             self.chaos_event(&key, crate::chaos::Kind::Money, amount, &tipper, &format!("tipped {}", crate::chaos::amount_text(amount)));
+        } else if let Some(follower) = self.chaos.follow(&m.login(), &said) {
+            if self.chaos.first_follow(&key, &follower) {
+                self.chaos_event(&key, crate::chaos::Kind::Follow, 1.0, &follower, "followed");
+            }
         }
     }
 

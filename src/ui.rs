@@ -1780,6 +1780,11 @@ impl App {
                             ui.add(egui::DragValue::new(&mut rule.min).range(0.0..=1_000_000.0).speed(1.0).max_decimals(decimals));
                             ui.label(RichText::new(unit).color(p.muted));
                         }
+                        if rule.kind == Kind::Follow {
+                            ui.label(RichText::new("ⓘ").color(p.muted)).on_hover_text(
+                                "Twitch doesn't show follows in chat, so a follow counts when a chat bot below announces it, like “Thanks for the follow @Joey!”. Turn on your bot's follow message for this.\nKick follows count by themselves.\nEach person counts once, even if they unfollow and follow again.",
+                            );
+                        }
                     });
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Press").color(p.muted));
@@ -1905,10 +1910,10 @@ impl App {
             self.chaos_capture = None;
         }
 
-        section(ui, p, "TIP BOTS");
+        section(ui, p, "CHAT BOTS");
         let r = ui
             .add(TextEdit::singleline(&mut self.chaos_bots_input).hint_text("streamelements, streamlabs").desired_width(f32::INFINITY))
-            .on_hover_text("Money tips count when one of these bots announces them in your chat, like “Joey just tipped $5.00!”. Amounts are read as plain numbers, whatever the currency.");
+            .on_hover_text("Tips and Twitch follows count when one of these bots announces them in your chat, like “Joey just tipped $5.00!” or “Thanks for the follow @Joey!”. Amounts are read as plain numbers, whatever the currency.");
         if r.changed() {
             cfg.tip_bots = self.chaos_bots_input.split(',').filter_map(util::normalize).collect();
         }
