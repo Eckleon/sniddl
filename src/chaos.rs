@@ -360,11 +360,41 @@ fn foreground_title() -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-/// Presses and releases one key, by scan code, which is what games read.
+/// The mouse buttons a rule can press instead of a key: (virtual-key code, name).
+pub const MOUSE: [(u16, &str); 5] = [(0x01, "Left click"), (0x02, "Right click"), (0x04, "Middle click"), (0x05, "Mouse 4"), (0x06, "Mouse 5")];
+
+/// Presses and releases one mouse button where the pointer is.
+fn click(vk: u16, hold: Duration) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN,
+        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+    };
+    // (button down, button up, which side button)
+    let (down, up, data) = match vk {
+        0x01 => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
+        0x02 => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+        0x04 => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+        0x05 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 1),
+        0x06 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 2),
+        _ => return false,
+    };
+    let send = |flags: u32| {
+        let input = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: data, dwFlags: flags, time: 0, dwExtraInfo: 0 } } };
+        unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) == 1 }
+    };
+    let ok = send(down);
+    std::thread::sleep(hold.max(Duration::from_millis(50)));
+    send(up) && ok
+}
+
+/// Presses and releases one key, by scan code, which is what games read. Mouse buttons click.
 fn press(vk: u16, hold: Duration) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC_EX,
     };
+    if MOUSE.iter().any(|(m, _)| *m == vk) {
+        return click(vk, hold);
+    }
     let sc = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC_EX) };
     if sc == 0 {
         return false;
@@ -426,6 +456,9 @@ pub fn key_name(vk: u16) -> String {
     };
     if !fixed.is_empty() {
         return fixed.into();
+    }
+    if let Some((_, name)) = MOUSE.iter().find(|(m, _)| *m == vk) {
+        return name.to_string();
     }
     match vk {
         0x30..=0x39 | 0x41..=0x5A => return (vk as u8 as char).to_string(),
@@ -506,6 +539,14 @@ mod tests {
         assert!(down(), "F24 should be held down");
         assert!(t.join().unwrap());
         assert!(!down(), "F24 should be released");
+    }
+
+    #[test]
+    fn mouse_buttons_have_names() {
+        assert_eq!(key_name(0x01), "Left click");
+        assert_eq!(key_name(0x02), "Right click");
+        assert_eq!(key_name(0x47), "G");
+        assert!(!click(0x47, Duration::ZERO)); // not a mouse button: nothing is sent
     }
 
     #[test]

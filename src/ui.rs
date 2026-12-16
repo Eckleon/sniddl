@@ -1794,9 +1794,21 @@ impl App {
                         if ui.add(b).on_hover_text("Click, then press the key your game uses. Esc cancels.").clicked() {
                             self.chaos_capture = if picking { None } else { Some((rule.id, false)) };
                         }
+                        ui.menu_button("🖱", |ui| {
+                            for (vk, name) in chaos::MOUSE {
+                                if ui.button(name).clicked() {
+                                    rule.vk = vk;
+                                    rule.key = name.to_string();
+                                    self.chaos_capture = None;
+                                    ui.close_menu();
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Press a mouse button instead: left click, right click…");
                         ui.label(RichText::new("hold").color(p.muted));
                         ui.add(egui::DragValue::new(&mut rule.hold).range(0.0..=30.0).speed(0.1).max_decimals(1).suffix(" s"))
-                            .on_hover_text("How long the key is held down. 0 is a quick tap.");
+                            .on_hover_text("How long the key or mouse button is held down. 0 is a quick tap or click.");
                     });
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Cooldown").color(p.muted));
