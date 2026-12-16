@@ -26,10 +26,12 @@ pub enum Kind {
     Sub,
     Gift,
     Raid,
+    /// A new follower: on Twitch when a chat bot announces it, on Kick by itself
+    Follow,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [Kind::Bits, Kind::Money, Kind::Sub, Kind::Gift, Kind::Raid];
+    pub const ALL: [Kind; 6] = [Kind::Bits, Kind::Money, Kind::Sub, Kind::Gift, Kind::Raid, Kind::Follow];
     pub fn label(self) -> &'static str {
         match self {
             Kind::Bits => "Bits",
@@ -37,6 +39,7 @@ impl Kind {
             Kind::Sub => "Sub",
             Kind::Gift => "Gift subs",
             Kind::Raid => "Raid",
+            Kind::Follow => "Follow",
         }
     }
     /// What the "at least" number counts; None when there's nothing to count.
@@ -47,6 +50,7 @@ impl Kind {
             Kind::Sub => None,
             Kind::Gift => Some("subs"),
             Kind::Raid => Some("viewers"),
+            Kind::Follow => None,
         }
     }
     pub fn default_min(self) -> f64 {
@@ -56,6 +60,7 @@ impl Kind {
             Kind::Sub => 0.0,
             Kind::Gift => 1.0,
             Kind::Raid => 10.0,
+            Kind::Follow => 0.0,
         }
     }
 }
@@ -224,6 +229,9 @@ pub struct Engine {
     last: HashMap<(u32, u32), Instant>,
     /// Gifted subs still to arrive one by one after a "gifted N subs" line, per gifter.
     gifts: HashMap<String, (u32, Instant)>,
+    /// Who has followed since Sniddl started, per channel, so unfollowing and following again
+    /// (or a bot announcing twice) doesn't press keys twice.
+    followed: std::collections::HashSet<(String, String)>,
     tx: Option<Sender<Press>>,
     waiting: Arc<AtomicUsize>,
     /// The last thing the key presser did, for the settings screen.
@@ -232,7 +240,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn new() -> Self {
-        Self { cfg: Cfg::default(), last: HashMap::new(), gifts: HashMap::new(), tx: None, waiting: Arc::new(AtomicUsize::new(0)), status: Arc::new(Mutex::new(String::new())) }
+        Self { cfg: Cfg::default(), last: HashMap::new(), gifts: HashMap::new(), followed: Default::default(), tx: None, waiting: Arc::new(AtomicUsize::new(0)), status: Arc::new(Mutex::new(String::new())) }
     }
 
     /// The rule an event reaches: the one with the biggest "at least" it meets, so a $10 tip
@@ -330,6 +338,31 @@ impl Engine {
         let name = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '_').to_string();
         let who = text.split_whitespace().find(|w| w.starts_with('@')).or_else(|| text.split_whitespace().next()).map(name).filter(|n| !n.is_empty()).unwrap_or_else(|| "Someone".into());
         Some((who, amount))
+    }
+}
+
+impl Engine {
+    /// A new follower announced by a chat bot (the same bots as tips): who followed.
+    /// "Thanks for the follow @Joey!", "Joey just followed!", "Welcome new follower Joey"
+    pub fn follow(&self, login: &str, text: &str) -> Option<String> {
+        if !self.cfg.tip_bots.iter().any(|b| b.eq_ignore_ascii_case(login)) {
+            return None;
+        }
+        let lower = text.to_lowercase();
+        // not "don't forget to follow!" or "follow me on twitter"
+        if !["followed", "for the follow", "for following", "new follower"].iter().any(|w| lower.contains(w)) || money(text).is_some() {
+            return None;
+        }
+        let name = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '_').to_string();
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let after_new_follower = words.windows(3).find(|w| w[0].eq_ignore_ascii_case("new") && name(w[1]).eq_ignore_ascii_case("follower")).map(|w| w[2]);
+        let who = words.iter().copied().find(|w| w.starts_with('@')).or(after_new_follower).or_else(|| words.first().copied()).map(name).filter(|n| !n.is_empty())?;
+        Some(who)
+    }
+
+    /// True the first time this person follows this channel since Sniddl started.
+    pub fn first_follow(&mut self, channel: &str, who: &str) -> bool {
+        self.followed.insert((channel.to_string(), who.to_lowercase()))
     }
 }
 
@@ -678,6 +711,20 @@ mod tests {
         assert_eq!(e.gift("joey", None), None);
         assert_eq!(e.gift("joey", None), Some(1));
         assert_eq!(e.gift("anna", None), Some(1));
+    }
+
+    #[test]
+    fn follows_from_bots_once_each() {
+        let mut e = Engine::new();
+        assert_eq!(e.follow("streamelements", "Thanks for the follow @Joey!"), Some("Joey".into()));
+        assert_eq!(e.follow("StreamLabs", "Joey just followed! Welcome!"), Some("Joey".into()));
+        assert_eq!(e.follow("streamelements", "Welcome new follower Joey_99 <3"), Some("Joey_99".into()));
+        assert_eq!(e.follow("streamelements", "Don't forget to follow the channel!"), None);
+        assert_eq!(e.follow("joey", "Joey just followed!"), None); // only from a bot
+        assert_eq!(e.follow("streamelements", "Joey followed and tipped $5"), None); // that's a tip
+        assert!(e.first_follow("eckleontv", "Joey"));
+        assert!(!e.first_follow("eckleontv", "joey"));
+        assert!(e.first_follow("kick:other", "joey"));
     }
 
     #[test]

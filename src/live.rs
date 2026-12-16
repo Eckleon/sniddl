@@ -313,6 +313,9 @@ impl Reader {
             }
             let sub = json!({"event": "pusher:subscribe", "data": {"auth": "", "channel": format!("chatrooms.{room}.v2")}});
             let _ = ws.send(Message::Text(sub.to_string().into()));
+            // the channel's own events, which include new followers
+            let sub = json!({"event": "pusher:subscribe", "data": {"auth": "", "channel": format!("channel.{channel_id}")}});
+            let _ = ws.send(Message::Text(sub.to_string().into()));
             let mut said = false;
             let mut last_rx = Instant::now();
             let mut pinged = false;
@@ -847,6 +850,14 @@ fn kick_event(sh: &mut Shared, key: &str, ev: &str, d: &Value) {
             let n = d["gifted_usernames"].as_array().map_or(1, Vec::len);
             sh.add_notice(key, format!("🎁 {u} gifted {n} sub{}", if n == 1 { "" } else { "s" }), None, None);
             sh.chaos_event(key, crate::chaos::Kind::Gift, n as f64, u, &format!("gifted {n} sub{}", if n == 1 { "" } else { "s" }));
+        }
+        "App\\Events\\FollowersUpdated" => {
+            // also sent on an unfollow, with "followed": false
+            if let (Some(true), Some(u)) = (d["followed"].as_bool(), d["username"].as_str().filter(|u| !u.is_empty())) {
+                if sh.chaos.first_follow(key, u) {
+                    sh.chaos_event(key, crate::chaos::Kind::Follow, 1.0, u, "followed");
+                }
+            }
         }
         "App\\Events\\StreamHostEvent" => {
             let u = d["host_username"].as_str().unwrap_or("Someone");
