@@ -85,31 +85,84 @@ impl Default for Rule {
     }
 }
 
+/// One game's set of rules: Valorant, Minecraft, Rust… each with its own keys.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Game {
+    pub id: u32,
+    pub name: String,
+    /// Part of the game's window title. With it set, keys are pressed only while that window
+    /// is in front, and this game's rules are used whenever it is. Empty: any window.
+    pub window: String,
+    pub rules: Vec<Rule>,
+}
+
+impl Game {
+    pub fn add_rule(&mut self) -> u32 {
+        let id = self.rules.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+        let name = if self.rules.is_empty() { "Drop weapon".to_string() } else { format!("Rule {id}") };
+        self.rules.push(Rule { id, name, ..Rule::default() });
+        id
+    }
+    fn wants(&self, front_lower: &str) -> bool {
+        let w = self.window.trim().to_lowercase();
+        !w.is_empty() && front_lower.contains(&w)
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Cfg {
     pub enabled: bool,
     /// Channel keys whose events count: your own channel, not every chat you have open.
     pub channels: Vec<String>,
-    /// Press keys only while a window with this in its title is in front. Empty: any window.
-    pub window: String,
     /// Chat bots that announce tips ("Joey just tipped $5.00!").
     pub tip_bots: Vec<String>,
+    pub games: Vec<Game>,
+    /// The game whose rules run when no game's window is in front.
+    pub selected: u32,
+    /// Before games: one list of rules and one window. Moved into a game by `migrate`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<Rule>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub window: String,
 }
 
 impl Default for Cfg {
     fn default() -> Self {
-        Self { enabled: false, channels: Vec::new(), window: String::new(), tip_bots: vec!["streamelements".into(), "streamlabs".into()], rules: Vec::new() }
+        Self { enabled: false, channels: Vec::new(), tip_bots: vec!["streamelements".into(), "streamlabs".into()], games: Vec::new(), selected: 0, rules: Vec::new(), window: String::new() }
     }
 }
 
 impl Cfg {
-    pub fn add_rule(&mut self) -> u32 {
-        let id = self.rules.iter().map(|r| r.id).max().unwrap_or(0) + 1;
-        let name = if self.rules.is_empty() { "Drop weapon".to_string() } else { format!("Rule {id}") };
-        self.rules.push(Rule { id, name, ..Rule::default() });
+    pub fn add_game(&mut self) -> u32 {
+        let id = self.games.iter().map(|g| g.id).max().unwrap_or(0) + 1;
+        let name = if self.games.is_empty() { "My game".to_string() } else { format!("Game {id}") };
+        self.games.push(Game { id, name, ..Game::default() });
+        self.selected = id;
         id
+    }
+
+    /// Settings saved before games existed had one list of rules: they become the first game.
+    pub fn migrate(&mut self) {
+        if !self.rules.is_empty() || !self.window.is_empty() {
+            let (rules, window) = (std::mem::take(&mut self.rules), std::mem::take(&mut self.window));
+            if self.games.is_empty() {
+                let id = self.add_game();
+                let g = self.games.iter_mut().find(|g| g.id == id).unwrap();
+                g.window = window;
+                g.rules = rules;
+            }
+        }
+        if !self.games.iter().any(|g| g.id == self.selected) {
+            self.selected = self.games.first().map_or(0, |g| g.id);
+        }
+    }
+
+    /// The game whose rules run right now: the one whose window is in front, else the selected one.
+    pub fn game_for(&self, front: &str) -> Option<&Game> {
+        let front = front.to_lowercase();
+        self.games.iter().find(|g| g.wants(&front)).or_else(|| self.games.iter().find(|g| g.id == self.selected))
     }
 }
 
@@ -134,7 +187,8 @@ pub enum Outcome {
 
 pub struct Engine {
     pub cfg: Cfg,
-    last: HashMap<u32, Instant>,
+    /// When each rule last ran, by (game, rule)
+    last: HashMap<(u32, u32), Instant>,
     /// Gifted subs still to arrive one by one after a "gifted N subs" line, per gifter.
     gifts: HashMap<String, (u32, Instant)>,
     tx: Option<Sender<Press>>,
@@ -150,49 +204,59 @@ impl Engine {
 
     /// The rule an event reaches: the one with the biggest "at least" it meets, so a $10 tip
     /// runs the $10 rule and not the $5 one as well.
-    fn pick(&self, channel: &str, kind: Kind, amount: f64) -> Option<&Rule> {
+    fn pick(&self, channel: &str, kind: Kind, amount: f64, front: &str) -> Option<(&Game, &Rule)> {
         if !self.cfg.enabled || !self.cfg.channels.iter().any(|c| c == channel) {
             return None;
         }
-        self.cfg
-            .rules
+        let game = self.cfg.game_for(front)?;
+        game.rules
             .iter()
             .filter(|r| r.on && r.kind == kind && r.vk != 0 && (kind == Kind::Sub || amount >= r.min))
             .max_by(|a, b| a.min.partial_cmp(&b.min).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|r| (game, r))
     }
 
     /// An event happened in a channel. Returns what a matching rule did, if there is one.
     pub fn event(&mut self, channel: &str, kind: Kind, amount: f64) -> Option<Outcome> {
-        let rule = self.pick(channel, kind, amount)?.clone();
+        if !self.cfg.enabled {
+            return None;
+        }
+        self.event_in(channel, kind, amount, &foreground_title())
+    }
+
+    /// `event`, told which window is in front.
+    fn event_in(&mut self, channel: &str, kind: Kind, amount: f64, front: &str) -> Option<Outcome> {
+        let (game, rule) = self.pick(channel, kind, amount, front)?;
+        let (gid, window, rule) = (game.id, game.window.clone(), rule.clone());
         let now = Instant::now();
-        if let Some(t) = self.last.get(&rule.id) {
+        if let Some(t) = self.last.get(&(gid, rule.id)) {
             let wait = Duration::from_secs(rule.cooldown as u64);
             if now - *t < wait {
                 return Some(Outcome::Cooling(rule.name, (wait - (now - *t)).as_secs() + 1));
             }
         }
-        if !self.queue(&rule, Duration::ZERO) {
+        if !self.queue(&rule, &window, Duration::ZERO) {
             return Some(Outcome::Busy(rule.name));
         }
-        self.last.insert(rule.id, now);
+        self.last.insert((gid, rule.id), now);
         Some(Outcome::Fired(rule.name, rule.key))
     }
 
     /// The Test button: presses the rule's key after a few seconds, time enough to switch to the game.
-    pub fn test(&mut self, rule: &Rule, delay: Duration) {
+    pub fn test(&mut self, rule: &Rule, window: &str, delay: Duration) {
         if rule.vk != 0 {
-            self.queue(rule, delay);
+            self.queue(rule, window, delay);
         }
     }
 
-    fn queue(&mut self, rule: &Rule, delay: Duration) -> bool {
+    fn queue(&mut self, rule: &Rule, window: &str, delay: Duration) -> bool {
         if self.waiting.load(Ordering::SeqCst) >= MAX_QUEUE {
             return false;
         }
         let tx = self.tx.get_or_insert_with(|| spawn_presser(self.waiting.clone(), self.status.clone()));
         let hold = Duration::from_millis((rule.hold.clamp(0.0, 30.0) * 1000.0) as u64);
         self.waiting.fetch_add(1, Ordering::SeqCst);
-        if tx.send(Press { vk: rule.vk, key: rule.key.clone(), hold, delay, window: self.cfg.window.trim().to_lowercase() }).is_err() {
+        if tx.send(Press { vk: rule.vk, key: rule.key.clone(), hold, delay, window: window.trim().to_lowercase() }).is_err() {
             self.waiting.fetch_sub(1, Ordering::SeqCst);
             return false;
         }
@@ -389,10 +453,44 @@ mod tests {
         let mut e = Engine::new();
         e.cfg.enabled = true;
         e.cfg.channels = vec!["me".into()];
+        let id = e.cfg.add_game();
+        let g = &mut e.cfg.games[0];
+        assert_eq!(g.id, id);
         // nothing in front has this title, so tests never press a real key
-        e.cfg.window = "sniddl-test-no-such-window".into();
-        e.cfg.rules = rules.iter().map(|&(id, kind, min, cooldown)| Rule { id, kind, min, cooldown, vk: 0x47, key: "G".into(), name: format!("r{id}"), ..Rule::default() }).collect();
+        g.window = NOWHERE.into();
+        g.rules = rules.iter().map(|&(id, kind, min, cooldown)| Rule { id, kind, min, cooldown, vk: 0x47, key: "G".into(), name: format!("r{id}"), ..Rule::default() }).collect();
         e
+    }
+    const NOWHERE: &str = "sniddl-test-no-such-window";
+
+    #[test]
+    fn the_game_in_front_wins() {
+        let mut e = engine(&[(1, Kind::Bits, 100.0, 0)]);
+        let id = e.cfg.add_game(); // selects it
+        let g = e.cfg.games.iter_mut().find(|g| g.id == id).unwrap();
+        g.name = "Minecraft".into();
+        g.window = "sniddl-test-minecraft".into();
+        g.rules = vec![Rule { id: 1, name: "jump".into(), vk: 0x20, key: "Space".into(), ..Rule::default() }];
+        // nothing recognised in front: the selected game
+        assert_eq!(e.event_in("me", Kind::Bits, 100.0, "Discord"), Some(Outcome::Fired("jump".into(), "Space".into())));
+        // the other game's window in front: its rules, even though it isn't selected
+        assert_eq!(e.event_in("me", Kind::Bits, 100.0, &format!("x {NOWHERE} x")), Some(Outcome::Fired("r1".into(), "G".into())));
+        // each game keeps its own cooldown
+        assert!(matches!(e.event_in("me", Kind::Bits, 100.0, "Discord"), Some(Outcome::Cooling(..))));
+    }
+
+    #[test]
+    fn old_settings_become_a_game() {
+        let mut c: Cfg = serde_json::from_str(r#"{"enabled":true,"channels":["me"],"window":"VALORANT","rules":[{"id":1,"name":"Drop weapon","kind":"bits","min":10,"vk":71,"key":"G"}]}"#).unwrap();
+        c.migrate();
+        assert_eq!((c.games.len(), c.selected), (1, c.games[0].id));
+        assert_eq!((c.games[0].window.as_str(), c.games[0].rules.len(), c.games[0].rules[0].vk), ("VALORANT", 1, 71));
+        assert!(c.rules.is_empty() && c.window.is_empty());
+        let saved = serde_json::to_string(&c).unwrap();
+        assert!(!saved.contains("\"rules\":[]") || saved.contains("\"games\""));
+        let mut again: Cfg = serde_json::from_str(&saved).unwrap();
+        again.migrate();
+        assert!(again == c);
     }
 
     /// Really presses F24 (a key nothing uses) and checks Windows saw it go down and come back up.
@@ -426,25 +524,25 @@ mod tests {
     #[test]
     fn biggest_rule_wins() {
         let mut e = engine(&[(1, Kind::Money, 5.0, 0), (2, Kind::Money, 10.0, 0), (3, Kind::Bits, 100.0, 0)]);
-        assert_eq!(e.event("me", Kind::Money, 4.0), None);
-        assert_eq!(e.event("me", Kind::Money, 7.0), Some(Outcome::Fired("r1".into(), "G".into())));
-        assert_eq!(e.event("me", Kind::Money, 25.0), Some(Outcome::Fired("r2".into(), "G".into())));
-        assert_eq!(e.event("me", Kind::Bits, 99.0), None);
+        assert_eq!(e.event_in("me", Kind::Money, 4.0, ""), None);
+        assert_eq!(e.event_in("me", Kind::Money, 7.0, ""), Some(Outcome::Fired("r1".into(), "G".into())));
+        assert_eq!(e.event_in("me", Kind::Money, 25.0, ""), Some(Outcome::Fired("r2".into(), "G".into())));
+        assert_eq!(e.event_in("me", Kind::Bits, 99.0, ""), None);
     }
 
     #[test]
     fn only_your_channel_and_only_when_on() {
         let mut e = engine(&[(1, Kind::Bits, 100.0, 0)]);
-        assert_eq!(e.event("someone_else", Kind::Bits, 500.0), None);
+        assert_eq!(e.event_in("someone_else", Kind::Bits, 500.0, ""), None);
         e.cfg.enabled = false;
-        assert_eq!(e.event("me", Kind::Bits, 500.0), None);
+        assert_eq!(e.event_in("me", Kind::Bits, 500.0, ""), None);
     }
 
     #[test]
     fn cooldown() {
         let mut e = engine(&[(1, Kind::Bits, 100.0, 30)]);
-        assert!(matches!(e.event("me", Kind::Bits, 100.0), Some(Outcome::Fired(..))));
-        assert!(matches!(e.event("me", Kind::Bits, 100.0), Some(Outcome::Cooling(_, 1..=30))));
+        assert!(matches!(e.event_in("me", Kind::Bits, 100.0, ""), Some(Outcome::Fired(..))));
+        assert!(matches!(e.event_in("me", Kind::Bits, 100.0, ""), Some(Outcome::Cooling(_, 1..=30))));
     }
 
     #[test]
