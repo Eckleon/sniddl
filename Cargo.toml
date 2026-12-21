@@ -1,6 +1,6 @@
 [package]
 name = "sniddl"
-version = "0.3.4"
+version = "0.3.5"
 edition = "2021"
 description = "Sniddl - a light, friendly Twitch, YouTube, Kick and TikTok chat reader"
 publish = false

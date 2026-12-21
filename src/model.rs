@@ -495,7 +495,7 @@ impl Shared {
         if let Some(bits) = bits {
             self.chaos_event(&key, crate::chaos::Kind::Bits, bits, &who, &format!("cheered {bits:.0} bits"));
         } else if let Some((tipper, amount)) = self.chaos.tip(&m.login(), &said) {
-            self.chaos_event(&key, crate::chaos::Kind::Money, amount, &tipper, &format!("tipped {}", crate::chaos::amount_text(amount)));
+            self.chaos_event(&key, crate::chaos::Kind::Money, self.chaos.worth(amount), &tipper, &format!("tipped {amount}"));
         } else if let Some(follower) = self.chaos.follow(&m.login(), &said) {
             if self.chaos.first_follow(&key, &follower) {
                 self.chaos_event(&key, crate::chaos::Kind::Follow, 1.0, &follower, "followed");
@@ -504,16 +504,19 @@ impl Shared {
     }
 
     /// Something a Chaos Keys rule can react to happened in this channel. When a rule matches,
-    /// a line in chat says what it did.
+    /// a line in chat says so: here if its keys have to wait, or once they're pressed.
     pub fn chaos_event(&mut self, key: &str, kind: crate::chaos::Kind, amount: f64, who: &str, what: &str) {
-        use crate::chaos::Outcome;
-        let title = match self.chaos.event(key, kind, amount) {
-            None => return,
-            Some(Outcome::Fired(rule, k)) => format!("🎲 {who} {what} → {rule} ({k})"),
-            Some(Outcome::Cooling(rule, secs)) => format!("⏳ {who} {what}, but {rule} needs {secs}s more to cool down"),
-            Some(Outcome::Busy(rule)) => format!("⏳ {who} {what}, but too many keys are waiting for {rule}"),
-        };
-        self.add_notice(key, title, None, None);
+        if let Some(title) = self.chaos.event(key, kind, amount, &format!("{who} {what}")) {
+            self.add_notice(key, title, None, None);
+        }
+    }
+
+    /// Lines from the key presser: what it pressed, or why it didn't.
+    pub fn chaos_reports(&mut self) {
+        let lines = std::mem::take(&mut *self.chaos.ctl.reports.lock().unwrap());
+        for (key, title) in lines {
+            self.add_notice(&key, title, None, None);
+        }
     }
 
     /// Adds a chat message from any platform to the channel with this key.
@@ -955,4 +958,46 @@ fn append_text(out: &mut Vec<Seg>, text: &str, ch: &HashMap<String, EmoteDef>, g
         }
     }
     flush(&mut buf, out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chaos::{Cfg, Kind, Rule};
+
+    /// Real Twitch chat lines, all the way to the presses they queue. (Tests press nothing.)
+    #[test]
+    fn chat_lines_reach_chaos_keys() {
+        let (jobs, _rx) = std::sync::mpsc::channel();
+        let mut sh = Shared::new(jobs);
+        sh.open("me");
+        let mut cfg = Cfg { enabled: true, channels: vec!["me".into()], ..Cfg::default() };
+        cfg.add_game();
+        let rule = |id, name: &str, kind, min| Rule { id, name: name.into(), kind, min, vk: 0x87, key: "F24".into(), cooldown: 10, ..Rule::default() };
+        cfg.games[0].rules = vec![rule(1, "drop", Kind::Money, 5.0), rule(2, "nade", Kind::Bits, 100.0)];
+        sh.chaos.set_cfg(cfg);
+        let queued = |sh: &Shared| sh.chaos.ctl.queue.lock().unwrap().jobs.iter().filter_map(|j| j.report.clone()).map(|r| r.1).collect::<Vec<_>>();
+        let say = |sh: &mut Shared, who: &str, tags: &str, text: &str| {
+            sh.handle(&crate::irc::parse(&format!("@display-name={who}{tags} :{who}!{who}@{who}.tmi.twitch.tv PRIVMSG #me :{text}")));
+        };
+
+        say(&mut sh, "joey", "", "Joey just tipped $5.00!"); // not a bot
+        say(&mut sh, "streamelements", "", "Joey just tipped ¥500!"); // about $3
+        say(&mut sh, "streamelements", "", "Multiple winners get $50");
+        assert!(queued(&sh).is_empty());
+        say(&mut sh, "streamelements", "", "Joey just tipped $5.00!");
+        say(&mut sh, "Anna", ";bits=100", "Cheer100 hi");
+        assert_eq!(queued(&sh), ["Joey tipped $5 → drop (F24)", "Anna cheered 100 bits → nade (F24)"]);
+        // during the cooldown it waits, and chat says so
+        say(&mut sh, "streamelements", "", "Sam just tipped €20!");
+        assert_eq!(queued(&sh).len(), 3);
+        let last = |sh: &Shared| match &sh.channels[0].lines.back().unwrap().kind {
+            LineKind::Notice { title, .. } => title.clone(),
+            _ => String::new(),
+        };
+        assert_eq!(last(&sh), "⏳ Sam tipped 20 EUR → drop, in about 10 seconds");
+        sh.chaos.ctl.reports.lock().unwrap().push(("me".into(), "🎲 done".into()));
+        sh.chaos_reports();
+        assert_eq!(last(&sh), "🎲 done");
+    }
 }

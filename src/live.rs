@@ -652,7 +652,8 @@ fn yt_action(sh: &mut Shared, key: &str, a: &Value, quiet: bool, ids: &mut HashM
             let title = format!("💰 {display} sent a Super {} · {amount}", if sticker { "Sticker" } else { "Chat" });
             let body = r.get("message").map(yt_body).filter(|(t, _)| !t.is_empty());
             sh.add_notice(key, title, body.is_some().then(|| (display.clone(), login.clone(), color)), body);
-            if let (false, Some(v)) = (quiet, crate::chaos::number(&amount)) {
+            if let (false, Some(v)) = (quiet, crate::money::parse(&amount)) {
+                let v = sh.chaos.worth(v);
                 sh.chaos_event(key, crate::chaos::Kind::Money, v, &display, &format!("sent {amount}"));
             }
         } else if let Some(r) = item.get("liveChatMembershipItemRenderer") {
@@ -668,7 +669,7 @@ fn yt_action(sh: &mut Shared, key: &str, a: &Value, quiet: bool, ids: &mut HashM
             let h = &r["header"]["liveChatSponsorshipsHeaderRenderer"];
             let (display, _, _) = yt_author(h);
             let title = format!("🎁 {display} {}", runs_text(&h["primaryText"]).trim_start_matches(&display).trim());
-            let n = crate::chaos::number(&runs_text(&h["primaryText"])).unwrap_or(1.0);
+            let n = crate::money::number(&runs_text(&h["primaryText"])).unwrap_or(1.0);
             sh.add_notice(key, title, None, None);
             if !quiet {
                 sh.chaos_event(key, crate::chaos::Kind::Gift, n, &display, &format!("gifted {n:.0} membership{}", if n == 1.0 { "" } else { "s" }));
