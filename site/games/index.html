@@ -21,7 +21,7 @@ a:hover { color: #fff; }
 .top { display: flex; align-items: center; gap: 22px; padding: 22px 0; }
 .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 18px; color: var(--ink); text-decoration: none; margin-right: auto; }
 .brand img { width: 28px; height: 28px; }
-.top a:not(.brand) { color: var(--soft); text-decoration: none; font-size: 15px; }
+.top a:not(.brand) { white-space: nowrap; color: var(--soft); text-decoration: none; font-size: 15px; }
 .top a:not(.brand):hover, .top a.on { color: var(--ink); }
 .top a.on { text-decoration: underline; }
 h1 { font-size: 52px; line-height: 1.05; margin: 40px 0 12px; letter-spacing: -.02em; }
@@ -44,6 +44,7 @@ footer a { color: var(--soft); }
   .game { grid-template-columns: minmax(0, 1fr); gap: 28px; }
   .shot { max-width: 360px; }
   h1 { font-size: 40px; }
+  .top a.hide-sm { display: none; }
 }
 </style>
 </head>
@@ -51,8 +52,8 @@ footer a { color: var(--soft); }
 
 <div class="wrap top">
   <a class="brand" href="/"><img src="/logo-64.png" alt="">Sniddl</a>
-  <a class="on" href="/games" aria-current="page">Games</a>
-  <a href="https://github.com/Eckleon/sniddl">GitHub</a>
+  <a href="/codes">Chaos Key Codes</a>
+  <a class="hide-sm" href="https://github.com/Eckleon/sniddl">GitHub</a>
   <a href="https://apps.microsoft.com/detail/9p8kf3jng782?hl=en-US&amp;gl=US">Download</a>
 </div>
 
@@ -82,7 +83,7 @@ footer a { color: var(--soft); }
 
 <footer>
   <div class="wrap">
-    <span>Sniddl by <a href="https://github.com/Eckleon">Eckleon</a> · <a href="/games">Games</a> · <a href="/privacy">Privacy</a></span>
+    <span>Sniddl by <a href="https://github.com/Eckleon">Eckleon</a> · <a href="/codes">Chaos Key Codes</a> · <a href="/privacy">Privacy</a></span>
     <span>Not affiliated with Twitch, YouTube, Kick or Riot Games.</span>
   </div>
 </footer>
