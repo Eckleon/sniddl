@@ -204,6 +204,7 @@ impl Game {
         [&self.name, &self.window, &self.exe].iter().any(|s| s.to_lowercase().contains("valorant"))
     }
     /// Whether a rule that's on presses a mouse button.
+    #[cfg(test)]
     pub fn clicks(&self) -> bool {
         self.rules.iter().any(|r| r.on && r.keys().iter().any(|vk| MOUSE.iter().any(|(m, _)| m == vk)))
     }

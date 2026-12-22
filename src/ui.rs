@@ -1850,12 +1850,7 @@ impl App {
 
             if game.is_valorant() {
                 ui.add_space(4.0);
-                let text = if game.clicks() {
-                    "Turn off rules that click: Riot permanently bans accounts for auto-clicking, and Valorant may ignore the clicks anyway. Key rules can be a risk too, so use them at your own risk."
-                } else {
-                    "Riot can suspend or ban accounts for programs that press keys for you. Use this at your own risk, and not in Ranked."
-                };
-                ui.label(RichText::new(text).small().color(warn));
+                ui.label(RichText::new("Automatic mouse clicks are against Riot's TOS and can get you banned.").small().color(warn));
                 ui.hyperlink_to(RichText::new("Riot's rules").small(), "https://support.riotgames.com/en-us/valorant/account/third-party-applications");
             }
 
