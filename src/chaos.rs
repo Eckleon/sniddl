@@ -118,6 +118,11 @@ pub struct Extra {
 pub const MAX_COMBO: usize = 4;
 
 impl Rule {
+    /// Seconds to hold, or to keep clicking: that needs a time, so it's 3 s until one is set.
+    pub fn hold_time(&self) -> f32 {
+        if self.again && self.hold <= 0.0 { 3.0 } else { self.hold }
+    }
+
     /// Adds a key to pick. The second one makes the rule press them one after another: a game
     /// needs a moment to pull out a weapon or an ability before it takes the next key. Shortcuts
     /// like Ctrl + C are held together.
@@ -506,8 +511,8 @@ fn make_press(game: &Game, rule: &Rule, due: Instant) -> Press {
         rule: (game.id, rule.id),
         keys: rule.keys(),
         gap: rule.then.then(|| secs(rule.gap, 10.0)),
-        hold: secs(rule.hold, 30.0),
-        again: rule.again && rule.hold > 0.0,
+        hold: secs(rule.hold_time(), 30.0),
+        again: rule.again,
         cooldown: Duration::from_secs(rule.cooldown as u64),
         guard: game.guard(),
         label: rule.label(),
@@ -856,6 +861,16 @@ mod tests {
         assert_eq!(c.game_for(&there, 0).unwrap().name, "Valorant 2");
         c.selected = c.games[0].id;
         assert_eq!(c.game_for(&there, 0).unwrap().name, "Valorant");
+    }
+
+    #[test]
+    fn keep_clicking_always_has_a_time() {
+        let g = Game::default();
+        let held = |again, hold| {
+            let p = make_press(&g, &Rule { vk: 1, again, hold, ..Rule::default() }, Instant::now());
+            (p.again, p.hold.as_millis())
+        };
+        assert_eq!([held(true, 0.0), held(true, 1.5), held(false, 0.0), held(false, 2.0)], [(true, 3000), (true, 1500), (false, 0), (false, 2000)]);
     }
 
     #[test]

@@ -1989,13 +1989,14 @@ impl App {
                             ui.add(egui::DragValue::new(&mut rule.gap).range(0.0..=10.0).speed(0.05).max_decimals(2).suffix(" s"))
                                 .on_hover_text("How long to wait between one press and the next. Give the game time to react, like pulling out a grenade before throwing it.");
                         }
-                        ui.label(RichText::new("hold").color(p.muted));
-                        ui.add(egui::DragValue::new(&mut rule.hold).range(0.0..=30.0).speed(0.1).max_decimals(1).suffix(" s"))
-                            .on_hover_text("How long the keys and mouse buttons are held down. 0 is a quick tap or click.");
-                        if rule.hold > 0.0 {
+                        rule.hold = rule.hold_time();
+                        ui.label(RichText::new(if rule.again { "for" } else { "hold" }).color(p.muted));
+                        ui.add(egui::DragValue::new(&mut rule.hold).range(if rule.again { 0.5..=30.0 } else { 0.0..=30.0 }).speed(0.1).max_decimals(1).suffix(" s"))
+                            .on_hover_text(if rule.again { "How long to keep clicking." } else { "How long the keys and mouse buttons are held down. 0 is a quick tap or click." });
+                        if rule.vk != 0 {
                             let click = rule.keys().last().is_some_and(|vk| chaos::MOUSE.iter().any(|(m, _)| m == vk));
                             ui.checkbox(&mut rule.again, if click { "Keep clicking" } else { "Keep pressing" })
-                                .on_hover_text("Clicks again and again for this long instead of holding. For guns that fire once per click, like most pistols.\nSome games treat repeated clicks as a macro: check your game's rules first.");
+                                .on_hover_text("Clicks again and again instead of holding. For guns that fire once per click, like most pistols.\nSome games treat repeated clicks as a macro: check your game's rules first.");
                         }
                     });
                     ui.horizontal(|ui| {
