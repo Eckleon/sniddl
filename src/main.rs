@@ -12,6 +12,7 @@ mod net;
 mod platform;
 mod press;
 mod settings;
+mod setups;
 mod sound;
 mod tiktok;
 mod twitch;

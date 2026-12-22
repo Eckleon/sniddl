@@ -99,6 +99,9 @@ pub struct Rule {
     pub gap: f32,
     /// Seconds to hold the key down; 0 is a tap.
     pub hold: f32,
+    /// Press the last key again and again for that long instead of holding it: a pistol fires once
+    /// per click.
+    pub again: bool,
     /// Seconds before this rule can run again.
     pub cooldown: u32,
 }
@@ -115,6 +118,21 @@ pub struct Extra {
 pub const MAX_COMBO: usize = 4;
 
 impl Rule {
+    /// Seconds to hold, or to keep clicking: that needs a time, so it's 3 s until one is set.
+    pub fn hold_time(&self) -> f32 {
+        if self.again && self.hold <= 0.0 { 3.0 } else { self.hold }
+    }
+
+    /// Adds a key to pick. The second one makes the rule press them one after another: a game
+    /// needs a moment to pull out a weapon or an ability before it takes the next key. Shortcuts
+    /// like Ctrl + C are held together.
+    pub fn add_key(&mut self) {
+        if self.more.is_empty() {
+            self.then = !matches!(self.vk, 0x10..=0x12 | 0xA0..=0xA5);
+        }
+        self.more.push(Extra::default());
+    }
+
     /// Everything this rule presses, in order.
     pub fn keys(&self) -> Vec<u16> {
         std::iter::once(self.vk).chain(self.more.iter().map(|e| e.vk)).filter(|vk| *vk != 0).take(MAX_COMBO).collect()
@@ -146,7 +164,7 @@ impl Rule {
 
 impl Default for Rule {
     fn default() -> Self {
-        Self { id: 0, on: true, name: "Drop weapon".into(), kind: Kind::Bits, min: 100.0, reward: String::new(), reward_name: String::new(), vk: 0, key: String::new(), more: Vec::new(), then: false, gap: 0.3, hold: 0.0, cooldown: 5 }
+        Self { id: 0, on: true, name: "Drop weapon".into(), kind: Kind::Bits, min: 100.0, reward: String::new(), reward_name: String::new(), vk: 0, key: String::new(), more: Vec::new(), then: false, gap: 1.0, hold: 0.0, again: false, cooldown: 5 }
     }
 }
 
@@ -180,6 +198,15 @@ impl Game {
     }
     pub fn guard(&self) -> Guard {
         Guard::new(&self.exe, &self.window)
+    }
+    /// Riot bans accounts for auto-clicking, so the panel warns about it.
+    pub fn is_valorant(&self) -> bool {
+        [&self.name, &self.window, &self.exe].iter().any(|s| s.to_lowercase().contains("valorant"))
+    }
+    /// Whether a rule that's on presses a mouse button.
+    #[cfg(test)]
+    pub fn clicks(&self) -> bool {
+        self.rules.iter().any(|r| r.on && r.keys().iter().any(|vk| MOUSE.iter().any(|(m, _)| m == vk)))
     }
 }
 
@@ -223,6 +250,17 @@ impl Cfg {
         id
     }
 
+    /// Adds a ready-made or shared game and picks it.
+    pub fn add_ready(&mut self, mut game: Game) {
+        let id = self.add_game();
+        let name = if game.name.is_empty() { "Shared game".to_string() } else { game.name.clone() };
+        // a second set for the same game: "Valorant 2"
+        let taken = |n: &str| self.games.iter().any(|g| g.name.trim().eq_ignore_ascii_case(n));
+        game.name = std::iter::once(name.clone()).chain((2..).map(|i| format!("{name} {i}"))).find(|n| !taken(n)).unwrap();
+        game.id = id;
+        *self.games.last_mut().unwrap() = game;
+    }
+
     /// Settings saved before games existed had one list of rules: they become the first game.
     pub fn migrate(&mut self) {
         if !self.rules.is_empty() || !self.window.is_empty() {
@@ -239,9 +277,10 @@ impl Cfg {
         }
     }
 
-    /// The game whose window this is.
+    /// The game whose window this is: the selected one, if there are several sets for it.
     fn game_in(&self, front: &Win) -> Option<&Game> {
-        self.games.iter().find(|g| !g.guard().any() && g.guard().allows(front))
+        let is_it = |g: &&Game| !g.guard().any() && g.guard().allows(front);
+        self.games.iter().find(|g| g.id == self.selected).filter(is_it).or_else(|| self.games.iter().find(is_it))
     }
 
     /// The game whose rules run right now: the one whose window is in front, else the one that
@@ -481,7 +520,8 @@ fn make_press(game: &Game, rule: &Rule, due: Instant) -> Press {
         rule: (game.id, rule.id),
         keys: rule.keys(),
         gap: rule.then.then(|| secs(rule.gap, 10.0)),
-        hold: secs(rule.hold, 30.0),
+        hold: secs(rule.hold_time(), 30.0),
+        again: rule.again,
         cooldown: Duration::from_secs(rule.cooldown as u64),
         guard: game.guard(),
         label: rule.label(),
@@ -817,5 +857,52 @@ mod tests {
         assert_eq!((ctl.alerts.pages(), ctl.alerts.menu_pages() >= 1), (0, true));
         cfg.lock().unwrap().enabled = false;
         read_to(&mut page, "\"rules\":[]");
+    }
+
+    #[test]
+    fn two_sets_for_one_game() {
+        let mut c = Cfg::default();
+        let ready = || crate::setups::SETUPS[0].game();
+        c.add_ready(ready());
+        c.add_ready(ready());
+        assert_eq!(c.games.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Valorant", "Valorant 2"]);
+        let there = Win { title: "VALORANT  ".into(), exe: "VALORANT-Win64-Shipping.exe".into() };
+        assert_eq!(c.game_for(&there, 0).unwrap().name, "Valorant 2");
+        c.selected = c.games[0].id;
+        assert_eq!(c.game_for(&there, 0).unwrap().name, "Valorant");
+    }
+
+    #[test]
+    fn keep_clicking_always_has_a_time() {
+        let g = Game::default();
+        let held = |again, hold| {
+            let p = make_press(&g, &Rule { vk: 1, again, hold, ..Rule::default() }, Instant::now());
+            (p.again, p.hold.as_millis())
+        };
+        assert_eq!([held(true, 0.0), held(true, 1.5), held(false, 0.0), held(false, 2.0)], [(true, 3000), (true, 1500), (false, 0), (false, 2000)]);
+    }
+
+    #[test]
+    fn a_second_key_waits_for_the_first() {
+        let mut r = Rule { vk: 0x45, ..Rule::default() };
+        r.add_key();
+        assert!(r.then && r.gap == 1.0);
+        // put back to together by hand: a third key doesn't undo that
+        r.then = false;
+        r.add_key();
+        assert!(!r.then);
+        let mut ctrl = Rule { vk: 0xA2, ..Rule::default() };
+        ctrl.add_key();
+        assert!(!ctrl.then);
+    }
+
+    #[test]
+    fn knows_when_valorant_rules_click() {
+        let mut g = Game { exe: "VALORANT-Win64-Shipping.exe".into(), ..Game::default() };
+        assert!(g.is_valorant() && !g.clicks() && !Game { name: "Rust".into(), ..Game::default() }.is_valorant());
+        g.rules.push(Rule { vk: 0x45, more: vec![Extra { vk: 0x01, key: "Left click".into() }], ..Rule::default() });
+        assert!(g.clicks());
+        g.rules[0].on = false;
+        assert!(!g.clicks());
     }
 }
