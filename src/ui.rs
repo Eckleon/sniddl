@@ -1977,7 +1977,7 @@ impl App {
                         if rule.vk != 0 && slots < chaos::MAX_COMBO {
                             let r = ui.add(Button::new("Add").min_size(vec2(0.0, 22.0))).on_hover_text("Add another key or mouse button to this rule: together (C + Left click) or one after another (E → Left click).");
                             if r.clicked() {
-                                rule.more.push(chaos::Extra::default());
+                                rule.add_key();
                                 self.chaos_capture = None;
                             }
                         }

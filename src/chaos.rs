@@ -115,6 +115,16 @@ pub struct Extra {
 pub const MAX_COMBO: usize = 4;
 
 impl Rule {
+    /// Adds a key to pick. The second one makes the rule press them one after another: a game
+    /// needs a moment to pull out a weapon or an ability before it takes the next key. Shortcuts
+    /// like Ctrl + C are held together.
+    pub fn add_key(&mut self) {
+        if self.more.is_empty() {
+            self.then = !matches!(self.vk, 0x10..=0x12 | 0xA0..=0xA5);
+        }
+        self.more.push(Extra::default());
+    }
+
     /// Everything this rule presses, in order.
     pub fn keys(&self) -> Vec<u16> {
         std::iter::once(self.vk).chain(self.more.iter().map(|e| e.vk)).filter(|vk| *vk != 0).take(MAX_COMBO).collect()
@@ -146,7 +156,7 @@ impl Rule {
 
 impl Default for Rule {
     fn default() -> Self {
-        Self { id: 0, on: true, name: "Drop weapon".into(), kind: Kind::Bits, min: 100.0, reward: String::new(), reward_name: String::new(), vk: 0, key: String::new(), more: Vec::new(), then: false, gap: 0.3, hold: 0.0, cooldown: 5 }
+        Self { id: 0, on: true, name: "Drop weapon".into(), kind: Kind::Bits, min: 100.0, reward: String::new(), reward_name: String::new(), vk: 0, key: String::new(), more: Vec::new(), then: false, gap: 1.0, hold: 0.0, cooldown: 5 }
     }
 }
 
@@ -842,5 +852,19 @@ mod tests {
         assert_eq!(c.game_for(&there, 0).unwrap().name, "Valorant 2");
         c.selected = c.games[0].id;
         assert_eq!(c.game_for(&there, 0).unwrap().name, "Valorant");
+    }
+
+    #[test]
+    fn a_second_key_waits_for_the_first() {
+        let mut r = Rule { vk: 0x45, ..Rule::default() };
+        r.add_key();
+        assert!(r.then && r.gap == 1.0);
+        // put back to together by hand: a third key doesn't undo that
+        r.then = false;
+        r.add_key();
+        assert!(!r.then);
+        let mut ctrl = Rule { vk: 0xA2, ..Rule::default() };
+        ctrl.add_key();
+        assert!(!ctrl.then);
     }
 }
