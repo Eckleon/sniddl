@@ -2035,6 +2035,9 @@ impl App {
             self.chaos_capture = None;
         }
 
+        section(ui, p, "STREAM ALERT");
+        self.alert_ui(ui, &mut cfg.alert);
+
         section(ui, p, "CHAT BOTS");
         let r = ui
             .add(TextEdit::singleline(&mut self.chaos_bots_input).hint_text("streamelements, streamlabs").desired_width(f32::INFINITY))
@@ -2053,6 +2056,51 @@ impl App {
             self.settings.chaos = cfg;
             self.cfg_dirty = true;
         }
+    }
+
+    /// The alert viewers see in OBS.
+    fn alert_ui(&mut self, ui: &mut Ui, a: &mut crate::alert::AlertCfg) {
+        let p = &self.pal.clone();
+        let alerts = self.chaos_ctl.alerts.clone();
+        ui.checkbox(&mut a.on, "Show an alert on stream");
+        if !a.on {
+            hint(ui, p, "Viewers see who did it and what happened, like “Joey tipped $5 · Drop weapon”, when the keys are pressed.");
+            return;
+        }
+        if alerts.blocked() {
+            ui.label(RichText::new("Another program uses this link's address. Pick a new one, then paste it into OBS again.").small().color(rgb(0xf59e0b)));
+            if ui.button("New link").clicked() {
+                a.port = if a.port < 47400 { a.port + 1 } else { 47331 };
+            }
+            return;
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Copy link for OBS").on_hover_text(a.link()).clicked() {
+                ui.ctx().copy_text(a.link());
+            }
+            if ui.button("Test alert").on_hover_text("Shows an alert without pressing anything").clicked() {
+                alerts.show("Drop weapon", "Joey tipped $5");
+            }
+            let n = alerts.pages();
+            let (dot, text, color) = if n > 0 { ("●", "Connected", rgb(0x22c55e)) } else { ("○", "Not in OBS yet", p.muted) };
+            ui.label(RichText::new(dot).color(color));
+            ui.label(RichText::new(text).color(p.muted));
+        });
+        if alerts.pages() == 0 {
+            hint(ui, p, "In OBS: Sources → + → Browser, paste the link as the URL, and set the size to 800 × 300. Keep Sniddl open while you stream.");
+        }
+        ui.ctx().request_repaint_after(Duration::from_secs(1)); // to notice OBS coming and going
+        ui.add_space(4.0);
+        seg(ui, &mut a.style, &crate::alert::STYLES);
+        seg(ui, &mut a.sound, &crate::alert::SOUNDS);
+        if a.sound != "none" {
+            row(ui, "Volume", |ui| {
+                ui.add(Slider::new(&mut a.volume, 0.0..=1.0).show_value(false));
+            });
+        }
+        row(ui, "Stays for", |ui| {
+            ui.add(egui::DragValue::new(&mut a.secs).range(2.0..=15.0).speed(0.1).max_decimals(0).suffix(" s"));
+        });
     }
 
     /// Connect Twitch: signing in, and what it found.
