@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Sniddl menu</title>
+<style>
+  * { margin: 0; box-sizing: border-box; }
+  html, body { height: 100%; overflow: hidden; background: transparent; }
+  body { font-family: "Segoe UI", system-ui, sans-serif; color: #fff; }
+  #menu { font-size: calc(clamp(12px, 5vw, 34px) * var(--fit, 1)); padding: .8em; opacity: 0; transition: opacity .4s; }
+  #menu.show { opacity: 1; }
+  h1 { font-size: 1.15em; font-weight: 800; line-height: 1.2; margin-bottom: .5em; overflow-wrap: anywhere; }
+  h1 small { font-size: .7em; font-weight: 700; margin-left: .4em; }
+  ul { list-style: none; padding: 0; display: grid; gap: .35em; }
+  footer { margin-top: .6em; text-align: center; font-size: .72em; font-weight: 600; line-height: 1.2; }
+  footer b { font-weight: 800; }
+  li { position: relative; display: flex; align-items: center; gap: .6em; padding: .4em .6em; border-radius: .5em; overflow: hidden; }
+  .name { flex: 1; font-weight: 700; line-height: 1.15; overflow-wrap: anywhere; }
+  .price { flex: none; max-width: 50%; font-weight: 700; font-size: .82em; line-height: 1.15; overflow-wrap: anywhere; }
+  .left { flex: none; font-weight: 700; font-variant-numeric: tabular-nums; }
+  li.cool .name, li.cool .price, .paused li { opacity: .45; }
+  .bar { position: absolute; left: 0; bottom: 0; height: .16em; width: 100%; transform-origin: left; transform: scaleX(0); background: #a78bfa; }
+
+  /* Vertical: always 9:16, rows share the height, the price goes under the name */
+  .tall { --w: min(100vw, 56.25vh); width: var(--w); height: calc(var(--w) * 16 / 9); margin: 0 auto; display: flex; flex-direction: column; }
+  #menu.tall { font-size: calc(var(--w) * .075 * var(--fit, 1)); }
+  .tall h1 { text-align: center; }
+  .tall ul { flex: 1; min-height: 0; grid-auto-rows: minmax(min-content, calc(var(--w) * .3)); align-content: start; }
+  .tall li { display: grid; grid-template-columns: 1fr auto; align-content: center; gap: .15em .5em; }
+  .tall .name { grid-area: 1 / 1; }
+  .tall .price { grid-area: 2 / 1; justify-self: start; max-width: 100%; }
+  .tall .left { grid-area: 1 / 2 / 3 / 3; align-self: center; font-size: 1.3em; }
+
+  .card { background: #15131f; border: .14em solid #8b5cf6; border-radius: .9em; }
+  .card li { background: #231f33; }
+  .card .price { color: #15131f; background: #c4b5fd; padding: .15em .5em; border-radius: .4em; }
+  .card footer b, .card h1 small { color: #c4b5fd; }
+
+  .bold { -webkit-text-stroke: .16em #000; paint-order: stroke fill; }
+  .bold h1 { text-transform: uppercase; }
+  .bold li { padding: .15em .2em; border-radius: 0; }
+  .bold .price, .bold footer b, .bold h1 small { color: #ffd60a; }
+  .bold .bar { background: #ffd60a; }
+
+  .neon h1 { text-shadow: 0 0 .08em #fff, 0 0 .25em #22d3ee, 0 0 .6em #0891b2; }
+  .neon li { background: #07141ab8; box-shadow: inset 0 0 0 .07em #22d3ee; }
+  .neon footer { text-shadow: 0 0 .2em #000, 0 0 .3em #000; }
+  .neon .price, .neon footer b, .neon h1 small { color: #f0abfc; text-shadow: 0 0 .3em #d946ef; }
+  .neon .bar { background: #22d3ee; }
+</style>
+<div id="menu"><h1></h1><ul></ul><footer>Powered by <b>sniddl.com</b></footer></div>
+<script>
+  const box = document.getElementById('menu'), title = box.querySelector('h1'), list = box.querySelector('ul');
+  let rows = [], last;
+  const make = (tag, cls, text) => {
+    const e = document.createElement(tag);
+    e.className = cls;
+    e.textContent = text; // as text: names can hold anything
+    return e;
+  };
+
+  function draw(m) {
+    last = m;
+    title.textContent = m.title;
+    if (m.paused) title.append(make('small', '', 'Paused'));
+    title.hidden = !title.textContent;
+    const now = performance.now();
+    rows = m.rules.map(r => {
+      const li = make('li', '', ''), left = make('span', 'left', ''), bar = make('span', 'bar', '');
+      li.append(make('span', 'name', r.name), left, make('span', 'price', r.price), bar);
+      return { li, left, bar, end: now + r.left, total: r.total };
+    });
+    list.replaceChildren(...rows.map(r => r.li));
+    box.className = m.style + (m.shape === 'tall' ? ' tall' : '') + (m.paused ? ' paused' : '') + (rows.length ? ' show' : '');
+    tick();
+    fit();
+  }
+
+  // A long menu gets smaller until it fits
+  function fit() {
+    for (let f = 1; f > .3; f -= .04) {
+      box.style.setProperty('--fit', f);
+      if (box.offsetHeight <= innerHeight + 1 && list.scrollHeight <= list.clientHeight + 1) break;
+    }
+  }
+
+  function tick() {
+    const now = performance.now();
+    for (const r of rows) {
+      const left = Math.max(0, r.end - now);
+      r.li.classList.toggle('cool', left > 0);
+      r.left.textContent = left ? Math.ceil(left / 1000) + 's' : '';
+      r.bar.style.transform = `scaleX(${left && r.total ? Math.min(1, left / r.total) : 0})`;
+    }
+  }
+  setInterval(tick, 100);
+  addEventListener('resize', () => last && fit());
+
+  (function connect() {
+    const es = new EventSource('/menu-events');
+    es.onmessage = e => draw(JSON.parse(e.data));
+    // Sniddl was closed: donations do nothing now, so take the menu down until it's back
+    es.onerror = () => { es.close(); box.classList.remove('show'); setTimeout(connect, 2000); };
+  })();
+</script>
+</html>

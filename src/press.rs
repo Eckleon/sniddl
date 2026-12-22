@@ -171,6 +171,11 @@ impl Queue {
         Step::Wait
     }
 
+    /// When this rule is done cooling down, if it isn't yet.
+    pub fn cooling(&self, rule: (u32, u32), cooldown: Duration, now: Instant) -> Option<Instant> {
+        self.last.get(&rule).map(|t| *t + cooldown).filter(|end| *end > now)
+    }
+
     /// Roughly how long until a new press of this rule would run.
     pub fn wait_for(&self, rule: (u32, u32), cooldown: Duration, now: Instant) -> Duration {
         let ahead = self.jobs.iter().filter(|j| j.rule == rule && j.report.is_some()).count() as u32;
@@ -198,6 +203,8 @@ pub struct Ctl {
     pub ctx: OnceLock<egui::Context>,
     /// On-stream alerts, shown as a press starts
     pub alerts: Arc<crate::alert::Alerts>,
+    /// The game last seen in front (its id), so tabbing out for a moment doesn't change the rules
+    pub playing: AtomicU32,
 }
 
 impl Ctl {

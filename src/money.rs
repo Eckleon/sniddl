@@ -36,6 +36,11 @@ impl Money {
     }
 }
 
+/// An amount in a currency given by its code: "$5", "5 EUR".
+pub fn price(amount: f64, code: &str) -> String {
+    known(code).map_or_else(|| amount_text(amount), |code| Money { amount, code }.to_string())
+}
+
 impl std::fmt::Display for Money {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.code {

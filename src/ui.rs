@@ -2038,6 +2038,9 @@ impl App {
         section(ui, p, "STREAM ALERT");
         self.alert_ui(ui, &mut cfg.alert);
 
+        section(ui, p, "STREAM MENU");
+        self.menu_ui(ui, &mut cfg.alert);
+
         section(ui, p, "CHAT BOTS");
         let r = ui
             .add(TextEdit::singleline(&mut self.chaos_bots_input).hint_text("streamelements, streamlabs").desired_width(f32::INFINITY))
@@ -2067,29 +2070,11 @@ impl App {
             hint(ui, p, "Viewers see who did it and what happened, like “Joey tipped $5 · Drop weapon”, when the keys are pressed.");
             return;
         }
-        if alerts.blocked() {
-            ui.label(RichText::new("Another program uses this link's address. Pick a new one, then paste it into OBS again.").small().color(rgb(0xf59e0b)));
-            if ui.button("New link").clicked() {
-                a.port = if a.port < 47400 { a.port + 1 } else { 47331 };
-            }
-            return;
+        let test = ("Test alert", "Shows an alert without pressing anything");
+        let Some(clicked) = obs_link(ui, p, a, a.link(), alerts.pages(), alerts.blocked(), "800 × 300", test) else { return };
+        if clicked {
+            alerts.show("Drop weapon", "Joey tipped $5");
         }
-        ui.horizontal(|ui| {
-            if ui.button("Copy link for OBS").on_hover_text(a.link()).clicked() {
-                ui.ctx().copy_text(a.link());
-            }
-            if ui.button("Test alert").on_hover_text("Shows an alert without pressing anything").clicked() {
-                alerts.show("Drop weapon", "Joey tipped $5");
-            }
-            let n = alerts.pages();
-            let (dot, text, color) = if n > 0 { ("●", "Connected", rgb(0x22c55e)) } else { ("○", "Not in OBS yet", p.muted) };
-            ui.label(RichText::new(dot).color(color));
-            ui.label(RichText::new(text).color(p.muted));
-        });
-        if alerts.pages() == 0 {
-            hint(ui, p, "In OBS: Sources → + → Browser, paste the link as the URL, and set the size to 800 × 300. Keep Sniddl open while you stream.");
-        }
-        ui.ctx().request_repaint_after(Duration::from_secs(1)); // to notice OBS coming and going
         ui.add_space(4.0);
         seg(ui, &mut a.style, &crate::alert::STYLES);
         seg(ui, &mut a.sound, &crate::alert::SOUNDS);
@@ -2101,6 +2086,30 @@ impl App {
         row(ui, "Stays for", |ui| {
             ui.add(egui::DragValue::new(&mut a.secs).range(2.0..=15.0).speed(0.1).max_decimals(0).suffix(" s"));
         });
+    }
+
+    /// The list of rules viewers see in OBS.
+    fn menu_ui(&mut self, ui: &mut Ui, a: &mut crate::alert::AlertCfg) {
+        let p = &self.pal.clone();
+        let alerts = self.chaos_ctl.alerts.clone();
+        ui.checkbox(&mut a.menu, "Show a menu on stream");
+        if !a.menu {
+            hint(ui, p, "Viewers see what they can set off, like “100 bits · Drop weapon”. It follows your rules, so there's no picture to update.");
+            return;
+        }
+        let size = if a.menu_shape == "tall" { "540 × 960" } else { "400 × 600" };
+        let see = ("See it", "Opens the menu in your browser");
+        let Some(clicked) = obs_link(ui, p, a, a.menu_link(), alerts.menu_pages(), alerts.blocked(), size, see) else { return };
+        if clicked {
+            platform::open_url(&a.menu_link());
+        }
+        ui.add_space(4.0);
+        seg(ui, &mut a.menu_shape, &crate::alert::SHAPES);
+        seg(ui, &mut a.menu_style, &crate::alert::STYLES);
+        row(ui, "Title", |ui| {
+            ui.add(TextEdit::singleline(&mut a.menu_title).hint_text("No title").char_limit(60).desired_width(210.0));
+        });
+        hint(ui, p, &format!("Set the source to {size} in OBS. Shows the rules that are on for the game you're playing. Rules count down while they cool off."));
     }
 
     /// Connect Twitch: signing in, and what it found.
@@ -2610,6 +2619,34 @@ fn icon_btn(ui: &mut Ui, p: &Pal, glyph: &str, on: bool, tip: &str) -> Response 
         .corner_radius(8)
         .min_size(vec2(30.0, 28.0));
     ui.add(b).on_hover_text(tip)
+}
+
+/// The row that gets a page into OBS: its link, another button, and whether OBS shows it.
+/// Returns whether that other button was clicked, or None when there's no link to give.
+#[allow(clippy::too_many_arguments)]
+fn obs_link(ui: &mut Ui, p: &Pal, a: &mut crate::alert::AlertCfg, link: String, pages: usize, blocked: bool, size: &str, (label, tip): (&str, &str)) -> Option<bool> {
+    if blocked {
+        ui.label(RichText::new("Another program uses this link's address. Pick a new one, then paste it into OBS again.").small().color(rgb(0xf59e0b)));
+        if ui.button("New link").clicked() {
+            a.port = if a.port < 47400 { a.port + 1 } else { 47331 };
+        }
+        return None;
+    }
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        if ui.button("Copy link for OBS").on_hover_text(&link).clicked() {
+            ui.ctx().copy_text(link);
+        }
+        clicked = ui.button(label).on_hover_text(tip).clicked();
+        let (dot, text, color) = if pages > 0 { ("●", "Connected", rgb(0x22c55e)) } else { ("○", "Not in OBS yet", p.muted) };
+        ui.label(RichText::new(dot).color(color));
+        ui.label(RichText::new(text).color(p.muted));
+    });
+    if pages == 0 {
+        hint(ui, p, &format!("In OBS: Sources → + → Browser, paste the link as the URL, and set the size to {size}. Keep Sniddl open while you stream."));
+    }
+    ui.ctx().request_repaint_after(Duration::from_secs(1)); // to notice OBS coming and going
+    Some(clicked)
 }
 
 fn section(ui: &mut Ui, p: &Pal, title: &str) {
