@@ -6,3 +6,4 @@
 # leftovers from the electron branch
 node_modules/
 bun.lock
+.wrangler/
