@@ -4,18 +4,18 @@
 //! Events come from the chat Sniddl already reads, so there's nothing to sign in to. Keys are
 //! pressed with Windows' ordinary SendInput, the same as any macro tool: nothing is hidden from
 //! a game or its anti-cheat, and a game is free to ignore them.
-use serde::{Deserialize, Serialize};
+use crate::money::{self, Money};
+pub use crate::press::{open_windows, MOUSE};
+use crate::press::{Ctl, Guard, Press, Win};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Presses waiting their turn. More than this and new ones are dropped, so a burst of
-/// donations can't keep pressing keys for minutes.
-const MAX_QUEUE: usize = 20;
-/// Pause between two presses.
-const GAP: Duration = Duration::from_millis(300);
+/// A donation that would have to wait longer than this for a cooldown is turned down.
+const MAX_WAIT: Duration = Duration::from_secs(30 * 60);
+/// F8 pauses and resumes until another key is picked.
+const PAUSE_KEY: u16 = 0x77;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -46,7 +46,7 @@ impl Kind {
     pub fn unit(self) -> Option<&'static str> {
         match self {
             Kind::Bits => Some("bits"),
-            Kind::Money => Some("any currency"),
+            Kind::Money => Some("money"), // the panel shows the currency instead
             Kind::Sub => None,
             Kind::Gift => Some("subs"),
             Kind::Raid => Some("viewers"),
@@ -130,7 +130,16 @@ pub struct Game {
     /// Part of the game's window title. With it set, keys are pressed only while that window
     /// is in front, and this game's rules are used whenever it is. Empty: any window.
     pub window: String,
+    /// The game's program, like "VALORANT-Win64-Shipping.exe". Used instead of the title when set.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub exe: String,
+    #[serde(deserialize_with = "known_rules")]
     pub rules: Vec<Rule>,
+}
+
+/// Skips rules this version can't read (made by a newer Sniddl) instead of refusing the whole file.
+fn known_rules<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Rule>, D::Error> {
+    Ok(Vec::<serde_json::Value>::deserialize(d)?.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
 }
 
 impl Game {
@@ -140,9 +149,8 @@ impl Game {
         self.rules.push(Rule { id, name, ..Rule::default() });
         id
     }
-    fn wants(&self, front_lower: &str) -> bool {
-        let w = self.window.trim().to_lowercase();
-        !w.is_empty() && front_lower.contains(&w)
+    pub fn guard(&self) -> Guard {
+        Guard::new(&self.exe, &self.window)
     }
 }
 
@@ -157,8 +165,13 @@ pub struct Cfg {
     pub games: Vec<Game>,
     /// The game whose rules run when no game's window is in front.
     pub selected: u32,
+    /// The currency rule amounts are in; tips in others are converted, roughly.
+    pub currency: String,
+    /// The key that pauses and resumes everything, from inside the game.
+    pub pause_vk: u16,
+    pub pause_key: String,
     /// Before games: one list of rules and one window. Moved into a game by `migrate`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "known_rules")]
     pub rules: Vec<Rule>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub window: String,
@@ -166,7 +179,7 @@ pub struct Cfg {
 
 impl Default for Cfg {
     fn default() -> Self {
-        Self { enabled: false, channels: Vec::new(), tip_bots: vec!["streamelements".into(), "streamlabs".into()], games: Vec::new(), selected: 0, rules: Vec::new(), window: String::new() }
+        Self { enabled: false, channels: Vec::new(), tip_bots: vec!["streamelements".into(), "streamlabs".into()], games: Vec::new(), selected: 0, currency: "USD".into(), pause_vk: PAUSE_KEY, pause_key: "F8".into(), rules: Vec::new(), window: String::new() }
     }
 }
 
@@ -196,112 +209,121 @@ impl Cfg {
     }
 
     /// The game whose rules run right now: the one whose window is in front, else the selected one.
-    pub fn game_for(&self, front: &str) -> Option<&Game> {
-        let front = front.to_lowercase();
-        self.games.iter().find(|g| g.wants(&front)).or_else(|| self.games.iter().find(|g| g.id == self.selected))
+    pub fn game_for(&self, front: &Win) -> Option<&Game> {
+        self.games.iter().find(|g| !g.guard().any() && g.guard().allows(front)).or_else(|| self.games.iter().find(|g| g.id == self.selected))
     }
-}
-
-struct Press {
-    keys: Vec<u16>,
-    /// Some: one after another, with this wait in between. None: all together.
-    gap: Option<Duration>,
-    key: String,
-    hold: Duration,
-    delay: Duration,
-    window: String,
 }
 
 /// What happened to an event that reached a rule.
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
-    /// The key was queued: rule name, key name
-    Fired(String, String),
-    /// The rule ran too recently: rule name, seconds left
-    Cooling(String, u64),
-    /// Too many presses are already waiting
-    Busy(String),
+    /// Its keys are waiting their turn: rule name, and how long for (about)
+    Queued(String, Duration),
+    /// Not run: rule name, and why
+    Refused(String, &'static str),
 }
 
 pub struct Engine {
     pub cfg: Cfg,
-    /// When each rule last ran, by (game, rule)
-    last: HashMap<(u32, u32), Instant>,
     /// Gifted subs still to arrive one by one after a "gifted N subs" line, per gifter.
     gifts: HashMap<String, (u32, Instant)>,
     /// Who has followed since Sniddl started, per channel, so unfollowing and following again
     /// (or a bot announcing twice) doesn't press keys twice.
     followed: std::collections::HashSet<(String, String)>,
-    tx: Option<Sender<Press>>,
-    waiting: Arc<AtomicUsize>,
-    /// The last thing the key presser did, for the settings screen.
-    pub status: Arc<Mutex<String>>,
+    pub ctl: Arc<Ctl>,
+    /// The pressing threads are running
+    started: bool,
 }
 
 impl Engine {
     pub fn new() -> Self {
-        Self { cfg: Cfg::default(), last: HashMap::new(), gifts: HashMap::new(), followed: Default::default(), tx: None, waiting: Arc::new(AtomicUsize::new(0)), status: Arc::new(Mutex::new(String::new())) }
+        Self { cfg: Cfg::default(), gifts: HashMap::new(), followed: Default::default(), ctl: Default::default(), started: false }
+    }
+
+    /// Takes new settings. Presses still waiting for a rule that's gone or off are dropped, and
+    /// turning Chaos Keys off lets go of everything.
+    pub fn set_cfg(&mut self, cfg: Cfg) {
+        if cfg.enabled {
+            self.start();
+        } else if self.cfg.enabled {
+            self.ctl.stop_now();
+        }
+        self.ctl.pause_key.store(if cfg.enabled { cfg.pause_vk as u32 } else { 0 }, std::sync::atomic::Ordering::SeqCst);
+        if !cfg.enabled && self.ctl.paused() {
+            self.ctl.pause(false);
+        }
+        self.ctl.retain(|j| j.report.is_none() || (cfg.enabled && cfg.games.iter().any(|g| g.id == j.rule.0 && g.rules.iter().any(|r| r.id == j.rule.1 && r.on))));
+        self.cfg = cfg;
+    }
+
+    fn start(&mut self) {
+        if !std::mem::replace(&mut self.started, true) && !cfg!(test) {
+            crate::press::spawn_presser(self.ctl.clone());
+            crate::press::spawn_pause_key(self.ctl.clone());
+        }
     }
 
     /// The rule an event reaches: the one with the biggest "at least" it meets, so a $10 tip
     /// runs the $10 rule and not the $5 one as well.
-    fn pick(&self, channel: &str, kind: Kind, amount: f64, front: &str) -> Option<(&Game, &Rule)> {
+    fn pick(&self, channel: &str, kind: Kind, amount: f64, front: &Win) -> Option<(&Game, &Rule)> {
         if !self.cfg.enabled || !self.cfg.channels.iter().any(|c| c == channel) {
             return None;
         }
         let game = self.cfg.game_for(front)?;
         game.rules
             .iter()
-            .filter(|r| r.on && r.kind == kind && r.vk != 0 && (kind == Kind::Sub || amount >= r.min))
+            // a hair under still counts, so rounding can't cost anyone their $5 rule
+            .filter(|r| r.on && r.kind == kind && !r.keys().is_empty() && (matches!(kind, Kind::Sub | Kind::Follow) || amount + 0.005 >= r.min))
             .max_by(|a, b| a.min.partial_cmp(&b.min).unwrap_or(std::cmp::Ordering::Equal))
             .map(|r| (game, r))
     }
 
-    /// An event happened in a channel. Returns what a matching rule did, if there is one.
-    pub fn event(&mut self, channel: &str, kind: Kind, amount: f64) -> Option<Outcome> {
+    /// An event happened in a channel ("Joey cheered 500 bits"). Returns a line for chat when its
+    /// keys can't be pressed right away; the pressing thread reports the rest.
+    pub fn event(&mut self, channel: &str, kind: Kind, amount: f64, what: &str) -> Option<String> {
         if !self.cfg.enabled {
             return None;
         }
-        self.event_in(channel, kind, amount, &foreground_title())
+        let front = crate::press::front();
+        let game = self.cfg.game_for(&front).map(|g| (g.guard().allows(&front), g.name.clone()));
+        Some(match self.event_in(channel, kind, amount, what, &front)? {
+            Outcome::Refused(rule, why) => format!("⏳ {what}, but {rule} {why}"),
+            Outcome::Queued(rule, _) if self.ctl.paused() => format!("⏸ {what} → {rule}, when you resume Chaos Keys"),
+            Outcome::Queued(rule, w) if w >= Duration::from_secs(1) => format!("⏳ {what} → {rule}, in about {}", crate::util::fmt_dur(w.as_secs())),
+            Outcome::Queued(rule, _) => match game {
+                Some((false, name)) => format!("⏳ {what} → {rule}, when {name} is in front"),
+                _ => return None,
+            },
+        })
     }
 
     /// `event`, told which window is in front.
-    fn event_in(&mut self, channel: &str, kind: Kind, amount: f64, front: &str) -> Option<Outcome> {
+    fn event_in(&mut self, channel: &str, kind: Kind, amount: f64, what: &str, front: &Win) -> Option<Outcome> {
         let (game, rule) = self.pick(channel, kind, amount, front)?;
-        let (gid, window, rule) = (game.id, game.window.clone(), rule.clone());
-        let now = Instant::now();
-        if let Some(t) = self.last.get(&(gid, rule.id)) {
-            let wait = Duration::from_secs(rule.cooldown as u64);
-            if now - *t < wait {
-                return Some(Outcome::Cooling(rule.name, (wait - (now - *t)).as_secs() + 1));
-            }
+        let (id, now) = ((game.id, rule.id), Instant::now());
+        let mut p = make_press(game, rule, now);
+        p.report = Some((channel.to_string(), format!("{what} → {} ({})", rule.name, rule.label())));
+        let name = rule.name.clone();
+        let wait = self.ctl.queue.lock().unwrap().wait_for(id, p.cooldown, now);
+        // following is free, so a wave of followers doesn't get to queue up
+        if kind == Kind::Follow && !wait.is_zero() {
+            return Some(Outcome::Refused(name, "is cooling down"));
         }
-        if !self.queue(&rule, &window, Duration::ZERO) {
-            return Some(Outcome::Busy(rule.name));
+        if wait > MAX_WAIT {
+            return Some(Outcome::Refused(name, "is cooling down for too long"));
         }
-        self.last.insert((gid, rule.id), now);
-        Some(Outcome::Fired(rule.name.clone(), rule.label()))
+        Some(if self.ctl.push(p) { Outcome::Queued(name, wait) } else { Outcome::Refused(name, "has too many others waiting") })
     }
 
-    /// The Test button: presses the rule's key after a few seconds, time enough to switch to the game.
-    pub fn test(&mut self, rule: &Rule, window: &str, delay: Duration) {
-        if rule.vk != 0 {
-            self.queue(rule, window, delay);
-        }
+    /// The Test button: presses the rule's keys after a few seconds, time enough to switch to the game.
+    pub fn test(&mut self, game: &Game, rule: &Rule, delay: Duration) {
+        self.start();
+        self.ctl.push(make_press(game, rule, Instant::now() + delay));
     }
 
-    fn queue(&mut self, rule: &Rule, window: &str, delay: Duration) -> bool {
-        if self.waiting.load(Ordering::SeqCst) >= MAX_QUEUE {
-            return false;
-        }
-        let tx = self.tx.get_or_insert_with(|| spawn_presser(self.waiting.clone(), self.status.clone()));
-        let hold = Duration::from_millis((rule.hold.clamp(0.0, 30.0) * 1000.0) as u64);
-        self.waiting.fetch_add(1, Ordering::SeqCst);
-        if tx.send(Press { keys: rule.keys(), gap: rule.then.then(|| Duration::from_millis((rule.gap.clamp(0.0, 10.0) * 1000.0) as u64)), key: rule.label(), hold, delay, window: window.trim().to_lowercase() }).is_err() {
-            self.waiting.fetch_sub(1, Ordering::SeqCst);
-            return false;
-        }
-        true
+    /// A tip's size in the currency the rules use.
+    pub fn worth(&self, m: Money) -> f64 {
+        m.to(&self.cfg.currency)
     }
 
     /// Twitch says "X is gifting 5 subs" and then lists each gift. Counts the first line as 5
@@ -325,19 +347,39 @@ impl Engine {
     }
 
     /// A tip announced by a tip bot: (who tipped, how much).
-    pub fn tip(&self, login: &str, text: &str) -> Option<(String, f64)> {
+    pub fn tip(&self, login: &str, text: &str) -> Option<(String, Money)> {
         if !self.cfg.tip_bots.iter().any(|b| b.eq_ignore_ascii_case(login)) {
             return None;
         }
-        let lower = text.to_lowercase();
-        if !["tipped", "donated", "tip", "donation"].iter().any(|w| lower.contains(w)) {
+        let words: Vec<String> = text.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase).collect();
+        let has = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
+        // "the donation goal is $500" is about tips without being one
+        let talk = has(&["goal", "giveaway", "prize", "winner", "winners", "minimum"]);
+        if !has(&["tipped", "donated"]) && (talk || !has(&["tip", "donation"])) {
             return None;
         }
-        let amount = money(text)?;
+        let amount = money::parse(text)?;
         // "Joey just tipped $5.00!" or "Thank you @Joey for the donation of $5.00"
         let name = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '_').to_string();
         let who = text.split_whitespace().find(|w| w.starts_with('@')).or_else(|| text.split_whitespace().next()).map(name).filter(|n| !n.is_empty()).unwrap_or_else(|| "Someone".into());
         Some((who, amount))
+    }
+}
+
+fn make_press(game: &Game, rule: &Rule, due: Instant) -> Press {
+    let secs = |s: f32, max: f32| Duration::from_millis((s.clamp(0.0, max) * 1000.0) as u64);
+    Press {
+        rule: (game.id, rule.id),
+        keys: rule.keys(),
+        gap: rule.then.then(|| secs(rule.gap, 10.0)),
+        hold: secs(rule.hold, 30.0),
+        cooldown: Duration::from_secs(rule.cooldown as u64),
+        guard: game.guard(),
+        label: rule.label(),
+        game: if game.name.trim().is_empty() { "the game".into() } else { game.name.trim().to_string() },
+        due,
+        report: None,
+        blocked: None,
     }
 }
 
@@ -350,7 +392,7 @@ impl Engine {
         }
         let lower = text.to_lowercase();
         // not "don't forget to follow!" or "follow me on twitter"
-        if !["followed", "for the follow", "for following", "new follower"].iter().any(|w| lower.contains(w)) || money(text).is_some() {
+        if !["followed", "for the follow", "for following", "new follower"].iter().any(|w| lower.contains(w)) || money::parse(text).is_some() {
             return None;
         }
         let name = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '_').to_string();
@@ -364,142 +406,6 @@ impl Engine {
     pub fn first_follow(&mut self, channel: &str, who: &str) -> bool {
         self.followed.insert((channel.to_string(), who.to_lowercase()))
     }
-}
-
-/// The first amount of money in a text: "$5.00", "CA$12", "€5,50", "¥500".
-pub fn money(text: &str) -> Option<f64> {
-    let at = text.find(|c: char| "$£€¥₩₹₽".contains(c))?;
-    number(&text[at..])
-}
-
-/// The first number in a text: "5", "5.00", "1,000.50", "5,50".
-pub fn number(text: &str) -> Option<f64> {
-    let start = text.find(|c: char| c.is_ascii_digit())?;
-    let s: String = text[start..].chars().take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',').collect();
-    let s = s.trim_end_matches(['.', ',']);
-    // The last . or , is a decimal point when one or two digits follow it; any other is a thousands mark.
-    let cut = s.rfind(['.', ',']).filter(|i| (1..=2).contains(&(s.len() - i - 1)));
-    let (whole, frac) = match cut {
-        Some(i) => (&s[..i], &s[i + 1..]),
-        None => (s, ""),
-    };
-    let whole: String = whole.chars().filter(char::is_ascii_digit).collect();
-    format!("{whole}.{}", if frac.is_empty() { "0" } else { frac }).parse().ok()
-}
-
-/// 5 -> "5", 5.5 -> "5.50"
-pub fn amount_text(v: f64) -> String {
-    if v.fract().abs() < 0.005 {
-        format!("{v:.0}")
-    } else {
-        format!("{v:.2}")
-    }
-}
-
-// ---------- pressing keys ----------
-
-fn spawn_presser(waiting: Arc<AtomicUsize>, status: Arc<Mutex<String>>) -> Sender<Press> {
-    let (tx, rx) = mpsc::channel::<Press>();
-    let _ = std::thread::Builder::new().name("chaos".into()).stack_size(64 * 1024).spawn(move || {
-        while let Ok(p) = rx.recv() {
-            std::thread::sleep(p.delay);
-            let front = foreground_title();
-            let msg = if !p.window.is_empty() && !front.to_lowercase().contains(&p.window) {
-                format!("Skipped {}: “{}” wasn't the window in front.", p.key, p.window)
-            } else if press(&p.keys, p.hold, p.gap) {
-                format!("Pressed {}.", p.key)
-            } else {
-                format!("Windows didn't let Sniddl press {}.", p.key)
-            };
-            *status.lock().unwrap() = msg;
-            waiting.fetch_sub(1, Ordering::SeqCst);
-            std::thread::sleep(GAP);
-        }
-    });
-    tx
-}
-
-fn foreground_title() -> String {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
-    let mut buf = [0u16; 256];
-    let n = unsafe { GetWindowTextW(GetForegroundWindow(), buf.as_mut_ptr(), buf.len() as i32) };
-    String::from_utf16_lossy(&buf[..n.max(0) as usize])
-}
-
-/// The mouse buttons a rule can press instead of a key: (virtual-key code, name).
-pub const MOUSE: [(u16, &str); 5] = [(0x01, "Left click"), (0x02, "Right click"), (0x04, "Middle click"), (0x05, "Mouse 4"), (0x06, "Mouse 5")];
-
-/// Pushes one mouse button down, or lets it go, where the pointer is.
-fn send_button(vk: u16, up: bool) -> bool {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN,
-        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
-    };
-    // (button down, button up, which side button)
-    let (down, release, data) = match vk {
-        0x01 => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
-        0x02 => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
-        0x04 => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
-        0x05 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 1),
-        0x06 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 2),
-        _ => return false,
-    };
-    let flags = if up { release } else { down };
-    let input = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: data, dwFlags: flags, time: 0, dwExtraInfo: 0 } } };
-    unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) == 1 }
-}
-
-/// Pushes one key down, or lets it go, by scan code, which is what games read.
-fn send_key(vk: u16, up: bool) -> bool {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC_EX,
-    };
-    if MOUSE.iter().any(|(m, _)| *m == vk) {
-        return send_button(vk, up);
-    }
-    let sc = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC_EX) };
-    if sc == 0 {
-        return false;
-    }
-    // Arrows, Insert/Delete, Home/End, Page Up/Down and the right-hand Ctrl and Alt share scan
-    // codes with number-pad keys and are told apart by an "extended" flag.
-    let ext = sc & 0xff00 != 0 || matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x5B | 0x5C | 0x5D | 0x6F | 0x90 | 0xA3 | 0xA5);
-    let mut flags = KEYEVENTF_SCANCODE;
-    if ext {
-        flags |= KEYEVENTF_EXTENDEDKEY;
-    }
-    if up {
-        flags |= KEYEVENTF_KEYUP;
-    }
-    let input = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: 0, wScan: (sc & 0xff) as u16, dwFlags: flags, time: 0, dwExtraInfo: 0 } } };
-    unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) == 1 }
-}
-
-/// Presses keys and mouse buttons. With a gap, one after another, each held and let go before
-/// the next: E, wait, Left click. Without one, together: each goes down in order, they're held,
-/// then let go in reverse, the way a person presses C + Left click.
-fn press(keys: &[u16], hold: Duration, gap: Option<Duration>) -> bool {
-    let mut ok = !keys.is_empty();
-    if let Some(gap) = gap {
-        for (i, vk) in keys.iter().enumerate() {
-            if i > 0 {
-                std::thread::sleep(gap);
-            }
-            ok &= send_key(*vk, false);
-            std::thread::sleep(hold.max(Duration::from_millis(50)));
-            ok &= send_key(*vk, true);
-        }
-        return ok;
-    }
-    for vk in keys {
-        ok &= send_key(*vk, false);
-        std::thread::sleep(Duration::from_millis(15));
-    }
-    std::thread::sleep(hold.max(Duration::from_millis(50)));
-    for vk in keys.iter().rev() {
-        ok &= send_key(*vk, true); // always let go, even if something failed
-    }
-    ok
 }
 
 // ---------- picking a key ----------
@@ -581,22 +487,6 @@ mod tests {
     const NOWHERE: &str = "sniddl-test-no-such-window";
 
     #[test]
-    fn the_game_in_front_wins() {
-        let mut e = engine(&[(1, Kind::Bits, 100.0, 0)]);
-        let id = e.cfg.add_game(); // selects it
-        let g = e.cfg.games.iter_mut().find(|g| g.id == id).unwrap();
-        g.name = "Minecraft".into();
-        g.window = "sniddl-test-minecraft".into();
-        g.rules = vec![Rule { id: 1, name: "jump".into(), vk: 0x20, key: "Space".into(), ..Rule::default() }];
-        // nothing recognised in front: the selected game
-        assert_eq!(e.event_in("me", Kind::Bits, 100.0, "Discord"), Some(Outcome::Fired("jump".into(), "Space".into())));
-        // the other game's window in front: its rules, even though it isn't selected
-        assert_eq!(e.event_in("me", Kind::Bits, 100.0, &format!("x {NOWHERE} x")), Some(Outcome::Fired("r1".into(), "G".into())));
-        // each game keeps its own cooldown
-        assert!(matches!(e.event_in("me", Kind::Bits, 100.0, "Discord"), Some(Outcome::Cooling(..))));
-    }
-
-    #[test]
     fn old_settings_become_a_game() {
         let mut c: Cfg = serde_json::from_str(r#"{"enabled":true,"channels":["me"],"window":"VALORANT","rules":[{"id":1,"name":"Drop weapon","kind":"bits","min":10,"vk":71,"key":"G"}]}"#).unwrap();
         c.migrate();
@@ -610,46 +500,11 @@ mod tests {
         assert!(again == c);
     }
 
-    /// Really presses F24 (a key nothing uses) and checks Windows saw it go down and come back up.
-    /// Run by hand: cargo test presses_a_real_key -- --ignored
-    #[test]
-    #[ignore]
-    fn presses_a_real_key() {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-        let down = || unsafe { GetAsyncKeyState(0x87) } as u16 & 0x8000 != 0;
-        assert!(!down());
-        let t = std::thread::spawn(|| press(&[0x87, 0x86], Duration::from_millis(400), None));
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(down(), "F24 should be held down");
-        assert!(unsafe { GetAsyncKeyState(0x86) } as u16 & 0x8000 != 0, "F23 should be held down with it");
-        assert!(t.join().unwrap());
-        assert!(!down(), "F24 should be released");
-    }
-
     #[test]
     fn mouse_buttons_have_names() {
         assert_eq!(key_name(0x01), "Left click");
         assert_eq!(key_name(0x02), "Right click");
         assert_eq!(key_name(0x47), "G");
-        assert!(!send_button(0x47, false)); // not a mouse button: nothing is sent
-    }
-
-    /// Really presses F23 then F24, one after another, and checks they were never down together.
-    /// Run by hand: cargo test presses_one_after_another -- --ignored
-    #[test]
-    #[ignore]
-    fn presses_one_after_another() {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-        let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0;
-        let t = std::thread::spawn(|| press(&[0x86, 0x87], Duration::from_millis(300), Some(Duration::from_millis(300))));
-        std::thread::sleep(Duration::from_millis(150));
-        assert!(down(0x86) && !down(0x87), "first F23 alone");
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(!down(0x86) && !down(0x87), "then the wait, nothing held");
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(!down(0x86) && down(0x87), "then F24 alone");
-        assert!(t.join().unwrap());
-        assert!(!down(0x86) && !down(0x87));
     }
 
     #[test]
@@ -663,43 +518,6 @@ mod tests {
         // rules saved before combos load unchanged, and a rule without one saves no "more"
         let old: Rule = serde_json::from_str(r#"{"id":1,"name":"Drop weapon","kind":"bits","min":10,"vk":71,"key":"G"}"#).unwrap();
         assert!(old.more.is_empty() && !serde_json::to_string(&old).unwrap().contains("more"));
-    }
-
-    #[test]
-    fn numbers() {
-        assert_eq!(money("Joey just tipped $5.00!"), Some(5.0));
-        assert_eq!(money("CA$12"), Some(12.0));
-        assert_eq!(money("€5,50 danke"), Some(5.5));
-        assert_eq!(money("$1,000.50"), Some(1000.5));
-        assert_eq!(money("¥1,000"), Some(1000.0));
-        assert_eq!(money("thanks for 5 bits"), None);
-        assert_eq!(number("Gifted 20 memberships"), Some(20.0));
-        assert_eq!(amount_text(5.0), "5");
-        assert_eq!(amount_text(5.5), "5.50");
-    }
-
-    #[test]
-    fn biggest_rule_wins() {
-        let mut e = engine(&[(1, Kind::Money, 5.0, 0), (2, Kind::Money, 10.0, 0), (3, Kind::Bits, 100.0, 0)]);
-        assert_eq!(e.event_in("me", Kind::Money, 4.0, ""), None);
-        assert_eq!(e.event_in("me", Kind::Money, 7.0, ""), Some(Outcome::Fired("r1".into(), "G".into())));
-        assert_eq!(e.event_in("me", Kind::Money, 25.0, ""), Some(Outcome::Fired("r2".into(), "G".into())));
-        assert_eq!(e.event_in("me", Kind::Bits, 99.0, ""), None);
-    }
-
-    #[test]
-    fn only_your_channel_and_only_when_on() {
-        let mut e = engine(&[(1, Kind::Bits, 100.0, 0)]);
-        assert_eq!(e.event_in("someone_else", Kind::Bits, 500.0, ""), None);
-        e.cfg.enabled = false;
-        assert_eq!(e.event_in("me", Kind::Bits, 500.0, ""), None);
-    }
-
-    #[test]
-    fn cooldown() {
-        let mut e = engine(&[(1, Kind::Bits, 100.0, 30)]);
-        assert!(matches!(e.event_in("me", Kind::Bits, 100.0, ""), Some(Outcome::Fired(..))));
-        assert!(matches!(e.event_in("me", Kind::Bits, 100.0, ""), Some(Outcome::Cooling(_, 1..=30))));
     }
 
     #[test]
@@ -727,12 +545,88 @@ mod tests {
         assert!(e.first_follow("kick:other", "joey"));
     }
 
+    /// The rule an event reaches, by name.
+    fn hit(e: &mut Engine, kind: Kind, amount: f64, front: &str) -> Option<String> {
+        match e.event_in("me", kind, amount, "x", &Win { title: front.into(), exe: "g.exe".into() })? {
+            Outcome::Queued(n, _) => Some(n),
+            Outcome::Refused(n, why) => Some(format!("{n} {why}")),
+        }
+    }
+
+    #[test]
+    fn the_game_in_front_wins() {
+        let mut e = engine(&[(1, Kind::Bits, 100.0, 0)]);
+        let id = e.cfg.add_game(); // selects it
+        let g = e.cfg.games.iter_mut().find(|g| g.id == id).unwrap();
+        g.window = "sniddl-test-minecraft".into();
+        g.rules = vec![Rule { id: 1, name: "jump".into(), vk: 0x20, key: "Space".into(), ..Rule::default() }];
+        assert_eq!(hit(&mut e, Kind::Bits, 100.0, "Notepad").as_deref(), Some("jump")); // nothing recognised: the selected game
+        assert_eq!(hit(&mut e, Kind::Bits, 100.0, &format!("x {NOWHERE} x")).as_deref(), Some("r1"));
+    }
+
+    #[test]
+    fn biggest_rule_wins() {
+        let mut e = engine(&[(1, Kind::Money, 5.0, 0), (2, Kind::Money, 10.0, 0), (3, Kind::Bits, 100.0, 0)]);
+        assert_eq!(hit(&mut e, Kind::Money, 4.0, ""), None);
+        assert_eq!(hit(&mut e, Kind::Money, 4.999, "").as_deref(), Some("r1"));
+        assert_eq!(hit(&mut e, Kind::Money, 25.0, "").as_deref(), Some("r2"));
+        assert_eq!(hit(&mut e, Kind::Bits, 99.0, ""), None);
+    }
+
+    #[test]
+    fn only_your_channel_and_only_when_on() {
+        let mut e = engine(&[(1, Kind::Bits, 100.0, 0)]);
+        assert_eq!(e.event_in("someone_else", Kind::Bits, 500.0, "x", &Win::default()), None);
+        e.cfg.enabled = false;
+        assert_eq!(hit(&mut e, Kind::Bits, 500.0, ""), None);
+    }
+
+    #[test]
+    fn donations_wait_and_follows_dont() {
+        let mut e = engine(&[(1, Kind::Bits, 100.0, 30), (2, Kind::Follow, 0.0, 30), (3, Kind::Sub, 0.0, 3600)]);
+        for n in 0..3 {
+            assert_eq!(e.event_in("me", Kind::Bits, 100.0, "x", &Win::default()), Some(Outcome::Queued("r1".into(), Duration::from_secs(30 * n))));
+        }
+        assert_eq!(hit(&mut e, Kind::Follow, 1.0, "").as_deref(), Some("r2"));
+        assert_eq!(hit(&mut e, Kind::Follow, 1.0, "").as_deref(), Some("r2 is cooling down"));
+        assert_eq!(hit(&mut e, Kind::Sub, 1.0, "").as_deref(), Some("r3"));
+        assert_eq!(hit(&mut e, Kind::Sub, 1.0, "").as_deref(), Some("r3 is cooling down for too long"));
+    }
+
+    #[test]
+    fn changing_settings_drops_what_was_waiting() {
+        let mut e = engine(&[(1, Kind::Bits, 100.0, 0), (2, Kind::Sub, 0.0, 0)]);
+        hit(&mut e, Kind::Bits, 100.0, "");
+        hit(&mut e, Kind::Sub, 1.0, "");
+        let mut cfg = e.cfg.clone();
+        cfg.games[0].rules.remove(0);
+        e.set_cfg(cfg.clone());
+        assert_eq!(e.ctl.queue.lock().unwrap().jobs.len(), 1);
+        cfg.enabled = false;
+        e.set_cfg(cfg);
+        assert_eq!(e.ctl.queue.lock().unwrap().jobs.len(), 0);
+    }
+
+    #[test]
+    fn a_rule_from_a_newer_version_is_skipped() {
+        let g: Game = serde_json::from_str(r#"{"id":1,"name":"V","rules":[{"id":1,"kind":"channel-points"},{"id":2,"kind":"bits"}]}"#).unwrap();
+        assert_eq!(g.rules.iter().map(|r| r.id).collect::<Vec<_>>(), [2]);
+    }
+
     #[test]
     fn tips_from_bots_only() {
-        let e = Engine::new();
-        assert_eq!(e.tip("streamelements", "Joey just tipped $5.00 PogChamp"), Some(("Joey".into(), 5.0)));
-        assert_eq!(e.tip("StreamLabs", "Thank you @Joey! for the donation of £10"), Some(("Joey".into(), 10.0)));
-        assert_eq!(e.tip("joey", "Joey just tipped $500.00"), None);
-        assert_eq!(e.tip("streamelements", "the giveaway prize is $50"), None);
+        let mut e = Engine::new();
+        let tip = |e: &Engine, who: &str, t: &str| e.tip(who, t).map(|(w, m)| (w, m.amount));
+        assert_eq!(tip(&e, "streamelements", "Joey just tipped $5.00 PogChamp"), Some(("Joey".into(), 5.0)));
+        assert_eq!(tip(&e, "StreamLabs", "Thank you @Joey! for the donation of £10"), Some(("Joey".into(), 10.0)));
+        assert_eq!(tip(&e, "streamelements", "Joey tipped $5 for your goal"), Some(("Joey".into(), 5.0)));
+        assert_eq!(tip(&e, "joey", "Joey just tipped $500.00"), None);
+        assert_eq!(tip(&e, "streamelements", "the giveaway prize is $50"), None);
+        assert_eq!(tip(&e, "streamelements", "Multiple winners get $50"), None);
+        assert_eq!(tip(&e, "streamelements", "Our donation goal is $500"), None);
+        let yen = e.tip("streamelements", "Joey just tipped ¥500").unwrap().1;
+        assert!(e.worth(yen) < 5.0);
+        e.cfg.currency = "JPY".into();
+        assert_eq!(e.worth(yen), 500.0);
     }
 }
