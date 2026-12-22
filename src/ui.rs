@@ -164,6 +164,7 @@ pub struct App {
     // Chaos Keys add-on: what the key presser did last, and the rule waiting for a key to be
     // picked (its id, which key of its combo, and whether every key has been let go since the click)
     chaos_ctl: Arc<crate::press::Ctl>,
+    twitch: crate::twitch::Twitch,
     /// Picking the pause key; true once every key has been let go
     chaos_pause_pick: Option<bool>,
     /// Open windows for the game menu, and the frame they were last shown in
@@ -208,8 +209,13 @@ impl App {
 
         let chaos_ctl = shared.lock().unwrap().chaos.ctl.clone();
         let _ = chaos_ctl.ctx.set(ctx.clone());
+        let twitch = shared.lock().unwrap().twitch.clone();
+        if !crate::demo::on() {
+            twitch.resume(&shared, &ctx);
+        }
         let mut app = Self {
             chaos_ctl,
+            twitch,
             chaos_pause_pick: None,
             chaos_windows: Default::default(),
             chaos_capture: None,
@@ -1758,6 +1764,10 @@ impl App {
             }
         }
 
+        section(ui, p, "TWITCH");
+        let twitch = self.twitch.info.lock().unwrap().clone();
+        self.twitch_ui(ui, &twitch);
+
         section(ui, p, "GAMES");
         let mut select = None;
         let mut add_game = false;
@@ -1876,12 +1886,31 @@ impl App {
                                 ui.label(RichText::new(unit).color(p.muted));
                             }
                         }
+                        if rule.kind == Kind::Points {
+                            let any = "Any reward";
+                            let shown: String = if rule.reward.is_empty() { any.into() } else { rule.reward_name.chars().take(18).collect() };
+                            egui::ComboBox::from_id_salt(("chaos-reward", sel, rule.id)).selected_text(shown).width(150.0).show_ui(ui, |ui| {
+                                if ui.selectable_label(rule.reward.is_empty(), any).clicked() {
+                                    rule.reward.clear();
+                                    rule.reward_name.clear();
+                                }
+                                for r in twitch.rewards.iter().flatten() {
+                                    if ui.selectable_label(rule.reward == r.id, format!("{} ({})", r.title, r.cost)).clicked() {
+                                        rule.reward = r.id.clone();
+                                        rule.reward_name = r.title.clone();
+                                    }
+                                }
+                            });
+                        }
                         if rule.kind == Kind::Follow {
                             ui.label(RichText::new("ⓘ").color(p.muted)).on_hover_text(
-                                "Twitch doesn't show follows in chat, so a follow counts when a chat bot below announces it, like “Thanks for the follow @Joey!”. Turn on your bot's follow message for this.\nKick follows count by themselves.\nEach person counts once, even if they unfollow and follow again.",
+                                "Connect Twitch above and follows count by themselves. Without it, one counts when a chat bot below announces it, like “Thanks for the follow @Joey!”.\nKick follows count by themselves.\nEach person counts once, even if they unfollow and follow again.",
                             );
                         }
                     });
+                    if rule.kind == Kind::Points && twitch.login.is_empty() {
+                        ui.label(RichText::new("Connect Twitch above to use channel points.").small().color(warn));
+                    }
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Press").color(p.muted));
                         // the first key, then any pressed together with it: C + Left click
@@ -2009,7 +2038,7 @@ impl App {
         section(ui, p, "CHAT BOTS");
         let r = ui
             .add(TextEdit::singleline(&mut self.chaos_bots_input).hint_text("streamelements, streamlabs").desired_width(f32::INFINITY))
-            .on_hover_text("Tips and Twitch follows count when one of these bots announces them in your chat, like “Joey just tipped $5.00!” or “Thanks for the follow @Joey!”. Rough exchange rates turn other currencies into yours.");
+            .on_hover_text("Tips count when one of these bots announces them in your chat, like “Joey just tipped $5.00!”. So do follows while Twitch isn't connected. Rough exchange rates turn other currencies into yours.");
         if r.changed() {
             cfg.tip_bots = self.chaos_bots_input.split(',').filter_map(util::normalize).collect();
         }
@@ -2023,6 +2052,73 @@ impl App {
         if cfg != before {
             self.settings.chaos = cfg;
             self.cfg_dirty = true;
+        }
+    }
+
+    /// Connect Twitch: signing in, and what it found.
+    fn twitch_ui(&mut self, ui: &mut Ui, info: &crate::twitch::Info) {
+        use crate::twitch::Phase;
+        let p = &self.pal.clone();
+        let warn = rgb(0xf59e0b);
+        let mut connect = false;
+        match &info.phase {
+            Phase::Off | Phase::Failed(_) => {
+                if let Phase::Failed(why) = &info.phase {
+                    ui.label(RichText::new(why).small().color(warn));
+                }
+                let b = Button::new(RichText::new("Connect Twitch").family(bold()).color(Color32::WHITE)).fill(rgb(0x9147ff)).min_size(vec2(0.0, 28.0));
+                connect = ui.add(b).on_hover_text("Opens twitch.tv to approve it. Sniddl never sees your password, and can only read followers and channel point rewards.").clicked();
+                hint(ui, p, "For your own channel: new followers and channel point rewards can press keys.");
+            }
+            Phase::Starting => {
+                ui.horizontal(|ui| {
+                    ui.label("Connecting to Twitch…");
+                    if ui.button("Cancel").clicked() {
+                        self.twitch.disconnect();
+                    }
+                });
+            }
+            Phase::Approve { code, url } => {
+                ui.label("Approve Sniddl Chat on the Twitch page that opened.");
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Code").color(p.muted));
+                    ui.label(RichText::new(code).family(bold()).size(17.0));
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Open the page again").clicked() {
+                        platform::open_url(url);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.twitch.disconnect();
+                    }
+                });
+                hint(ui, p, "Check that the page shows the same code. If you share your screen, you may want to hide it.");
+            }
+            Phase::On | Phase::Offline => {
+                ui.horizontal(|ui| {
+                    let on = info.phase == Phase::On;
+                    ui.label(RichText::new(if on { "●" } else { "○" }).color(if on { rgb(0x22c55e) } else { warn }));
+                    ui.label(RichText::new(&info.login).family(bold()));
+                    if !on {
+                        ui.label(RichText::new("reconnecting…").color(p.muted));
+                    } else if let Some(n) = info.followers {
+                        ui.label(RichText::new(format!("{n} follower{}", if n == 1 { "" } else { "s" })).color(p.muted));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(Button::new(RichText::new("Disconnect").color(p.muted)).frame(false)).clicked() {
+                            self.twitch.disconnect();
+                        }
+                    });
+                });
+                match &info.rewards {
+                    None => hint(ui, p, "Follows are read straight from Twitch. Channel points need an Affiliate or Partner channel."),
+                    Some(r) if r.is_empty() => hint(ui, p, "Follows are read straight from Twitch. Make a channel point reward on Twitch to use it in a rule."),
+                    Some(r) => hint(ui, p, &format!("Follows and {} channel point reward{} are read straight from Twitch.", r.len(), if r.len() == 1 { "" } else { "s" })),
+                };
+            }
+        }
+        if connect {
+            self.twitch.connect(&self.shared, ui.ctx());
         }
     }
 
@@ -2282,6 +2378,18 @@ impl eframe::App for App {
             self.sync_cfg(&mut sh);
         }
         sh.chaos_reports();
+        // Just connected: this is the streamer's channel, so open it and count its events.
+        let me = {
+            let mut i = self.twitch.info.lock().unwrap();
+            std::mem::take(&mut i.fresh).then(|| i.login.clone())
+        };
+        if let Some(me) = me {
+            self.open_channel(&mut sh, &me, false);
+            if !self.settings.chaos.channels.contains(&me) {
+                self.settings.chaos.channels.push(me);
+            }
+            self.cfg_dirty = true;
+        }
         // While a key is being picked, the pause key is just another key.
         let picking = self.chaos_capture.is_some() || self.chaos_pause_pick.is_some();
         let pause_key = if self.settings.chaos.enabled && !picking { self.settings.chaos.pause_vk } else { 0 };

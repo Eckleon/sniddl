@@ -92,6 +92,36 @@ pub fn listen_for_hotkey(ctx: egui::Context, hit: Arc<AtomicBool>) -> bool {
     spawned && rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
 }
 
+/// Encrypts bytes so only this Windows user can read them back.
+pub fn protect(data: &[u8]) -> Option<Vec<u8>> {
+    crypt(data, true)
+}
+
+pub fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
+    crypt(data, false)
+}
+
+fn crypt(data: &[u8], lock: bool) -> Option<Vec<u8>> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
+    let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
+    let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };
+    unsafe {
+        let ok = if lock {
+            CryptProtectData(&input, null(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        } else {
+            CryptUnprotectData(&input, null_mut(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        };
+        if ok == 0 || out.pbData.is_null() {
+            return None;
+        }
+        let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        LocalFree(out.pbData as _);
+        Some(v)
+    }
+}
+
 pub fn open_url(url: &str) {
     let lower = url.to_ascii_lowercase();
     if !(lower.starts_with("https://") || lower.starts_with("http://")) {

@@ -1,7 +1,8 @@
 //! Chaos Keys, an add-on: Bits, tips, subs, gifted subs and raids in your own chat press a key
 //! in your game ("Joey cheered 500 bits, drop your gun").
 //!
-//! Events come from the chat Sniddl already reads, so there's nothing to sign in to. Keys are
+//! Events come from the chat Sniddl already reads, and from Twitch itself once the streamer
+//! connects it (twitch.rs), for followers and channel points. Keys are
 //! pressed with Windows' ordinary SendInput, the same as any macro tool: nothing is hidden from
 //! a game or its anti-cheat, and a game is free to ignore them.
 use crate::money::{self, Money};
@@ -26,12 +27,14 @@ pub enum Kind {
     Sub,
     Gift,
     Raid,
-    /// A new follower: on Twitch when a chat bot announces it, on Kick by itself
+    /// A new follower: on Twitch once it's connected or when a chat bot announces it, on Kick by itself
     Follow,
+    /// A channel point reward on Twitch (once it's connected)
+    Points,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [Kind::Bits, Kind::Money, Kind::Sub, Kind::Gift, Kind::Raid, Kind::Follow];
+    pub const ALL: [Kind; 7] = [Kind::Bits, Kind::Money, Kind::Sub, Kind::Gift, Kind::Raid, Kind::Follow, Kind::Points];
     pub fn label(self) -> &'static str {
         match self {
             Kind::Bits => "Bits",
@@ -40,6 +43,7 @@ impl Kind {
             Kind::Gift => "Gift subs",
             Kind::Raid => "Raid",
             Kind::Follow => "Follow",
+            Kind::Points => "Points",
         }
     }
     /// What the "at least" number counts; None when there's nothing to count.
@@ -50,7 +54,7 @@ impl Kind {
             Kind::Sub => None,
             Kind::Gift => Some("subs"),
             Kind::Raid => Some("viewers"),
-            Kind::Follow => None,
+            Kind::Follow | Kind::Points => None,
         }
     }
     pub fn default_min(self) -> f64 {
@@ -60,7 +64,7 @@ impl Kind {
             Kind::Sub => 0.0,
             Kind::Gift => 1.0,
             Kind::Raid => 10.0,
-            Kind::Follow => 0.0,
+            Kind::Follow | Kind::Points => 0.0,
         }
     }
 }
@@ -74,6 +78,11 @@ pub struct Rule {
     pub kind: Kind,
     /// Smallest amount that counts: bits, money, gifted subs or raid viewers.
     pub min: f64,
+    /// For channel points: which reward, by Twitch's id (empty: any), and its title for showing.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reward: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reward_name: String,
     /// Windows virtual-key code; 0 until a key is picked.
     pub vk: u16,
     /// The key's name, for showing.
@@ -117,7 +126,7 @@ impl Rule {
 
 impl Default for Rule {
     fn default() -> Self {
-        Self { id: 0, on: true, name: "Drop weapon".into(), kind: Kind::Bits, min: 100.0, vk: 0, key: String::new(), more: Vec::new(), then: false, gap: 0.3, hold: 0.0, cooldown: 5 }
+        Self { id: 0, on: true, name: "Drop weapon".into(), kind: Kind::Bits, min: 100.0, reward: String::new(), reward_name: String::new(), vk: 0, key: String::new(), more: Vec::new(), then: false, gap: 0.3, hold: 0.0, cooldown: 5 }
     }
 }
 
@@ -265,7 +274,7 @@ impl Engine {
 
     /// The rule an event reaches: the one with the biggest "at least" it meets, so a $10 tip
     /// runs the $10 rule and not the $5 one as well.
-    fn pick(&self, channel: &str, kind: Kind, amount: f64, front: &Win) -> Option<(&Game, &Rule)> {
+    fn pick(&self, channel: &str, kind: Kind, amount: f64, reward: &str, front: &Win) -> Option<(&Game, &Rule)> {
         if !self.cfg.enabled || !self.cfg.channels.iter().any(|c| c == channel) {
             return None;
         }
@@ -273,20 +282,23 @@ impl Engine {
         game.rules
             .iter()
             // a hair under still counts, so rounding can't cost anyone their $5 rule
-            .filter(|r| r.on && r.kind == kind && !r.keys().is_empty() && (matches!(kind, Kind::Sub | Kind::Follow) || amount + 0.005 >= r.min))
-            .max_by(|a, b| a.min.partial_cmp(&b.min).unwrap_or(std::cmp::Ordering::Equal))
+            .filter(|r| r.on && r.kind == kind && !r.keys().is_empty() && (matches!(kind, Kind::Sub | Kind::Follow | Kind::Points) || amount + 0.005 >= r.min))
+            .filter(|r| kind != Kind::Points || r.reward.is_empty() || r.reward == reward)
+            // a rule for this very reward goes before one for any reward
+            .max_by(|a, b| (!a.reward.is_empty()).cmp(&!b.reward.is_empty()).then(a.min.total_cmp(&b.min)))
             .map(|r| (game, r))
     }
 
     /// An event happened in a channel ("Joey cheered 500 bits"). Returns a line for chat when its
     /// keys can't be pressed right away; the pressing thread reports the rest.
-    pub fn event(&mut self, channel: &str, kind: Kind, amount: f64, what: &str) -> Option<String> {
+    /// `reward` is the channel point reward's id, for `Kind::Points`.
+    pub fn event(&mut self, channel: &str, kind: Kind, amount: f64, reward: &str, what: &str) -> Option<String> {
         if !self.cfg.enabled {
             return None;
         }
         let front = crate::press::front();
         let game = self.cfg.game_for(&front).map(|g| (g.guard().allows(&front), g.name.clone()));
-        Some(match self.event_in(channel, kind, amount, what, &front)? {
+        Some(match self.event_in(channel, kind, amount, reward, what, &front)? {
             Outcome::Refused(rule, why) => format!("⏳ {what}, but {rule} {why}"),
             Outcome::Queued(rule, _) if self.ctl.paused() => format!("⏸ {what} → {rule}, when you resume Chaos Keys"),
             Outcome::Queued(rule, w) if w >= Duration::from_secs(1) => format!("⏳ {what} → {rule}, in about {}", crate::util::fmt_dur(w.as_secs())),
@@ -298,8 +310,8 @@ impl Engine {
     }
 
     /// `event`, told which window is in front.
-    fn event_in(&mut self, channel: &str, kind: Kind, amount: f64, what: &str, front: &Win) -> Option<Outcome> {
-        let (game, rule) = self.pick(channel, kind, amount, front)?;
+    fn event_in(&mut self, channel: &str, kind: Kind, amount: f64, reward: &str, what: &str, front: &Win) -> Option<Outcome> {
+        let (game, rule) = self.pick(channel, kind, amount, reward, front)?;
         let (id, now) = ((game.id, rule.id), Instant::now());
         let mut p = make_press(game, rule, now);
         p.report = Some((channel.to_string(), format!("{what} → {} ({})", rule.name, rule.label())));
@@ -547,7 +559,7 @@ mod tests {
 
     /// The rule an event reaches, by name.
     fn hit(e: &mut Engine, kind: Kind, amount: f64, front: &str) -> Option<String> {
-        match e.event_in("me", kind, amount, "x", &Win { title: front.into(), exe: "g.exe".into() })? {
+        match e.event_in("me", kind, amount, "", "x", &Win { title: front.into(), exe: "g.exe".into() })? {
             Outcome::Queued(n, _) => Some(n),
             Outcome::Refused(n, why) => Some(format!("{n} {why}")),
         }
@@ -576,7 +588,7 @@ mod tests {
     #[test]
     fn only_your_channel_and_only_when_on() {
         let mut e = engine(&[(1, Kind::Bits, 100.0, 0)]);
-        assert_eq!(e.event_in("someone_else", Kind::Bits, 500.0, "x", &Win::default()), None);
+        assert_eq!(e.event_in("someone_else", Kind::Bits, 500.0, "", "x", &Win::default()), None);
         e.cfg.enabled = false;
         assert_eq!(hit(&mut e, Kind::Bits, 500.0, ""), None);
     }
@@ -585,7 +597,7 @@ mod tests {
     fn donations_wait_and_follows_dont() {
         let mut e = engine(&[(1, Kind::Bits, 100.0, 30), (2, Kind::Follow, 0.0, 30), (3, Kind::Sub, 0.0, 3600)]);
         for n in 0..3 {
-            assert_eq!(e.event_in("me", Kind::Bits, 100.0, "x", &Win::default()), Some(Outcome::Queued("r1".into(), Duration::from_secs(30 * n))));
+            assert_eq!(e.event_in("me", Kind::Bits, 100.0, "", "x", &Win::default()), Some(Outcome::Queued("r1".into(), Duration::from_secs(30 * n))));
         }
         assert_eq!(hit(&mut e, Kind::Follow, 1.0, "").as_deref(), Some("r2"));
         assert_eq!(hit(&mut e, Kind::Follow, 1.0, "").as_deref(), Some("r2 is cooling down"));

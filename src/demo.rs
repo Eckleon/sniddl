@@ -100,6 +100,13 @@ pub fn settings(s: &mut Settings) {
 
 /// Opens the made-up channels and keeps adding chat to them.
 pub fn start(sh: &mut Shared, shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
+    *sh.twitch.info.lock().unwrap() = crate::twitch::Info {
+        phase: crate::twitch::Phase::On,
+        login: "novaplays".into(),
+        followers: Some(1284),
+        rewards: Some([("a", "Drop my gun", 500), ("b", "Make me jump", 1000)].map(|(id, title, cost)| crate::twitch::Reward { id: id.into(), title: title.into(), cost }).into()),
+        fresh: false,
+    };
     sh.open(ALL_KEY);
     for (key, viewers, title) in CHANNELS {
         sh.open(key);

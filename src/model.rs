@@ -322,6 +322,9 @@ pub struct Shared {
     pub conn: Conn,
     /// The Chaos Keys add-on
     pub chaos: crate::chaos::Engine,
+    /// The streamer's own Twitch account, if they connected it
+    pub twitch: crate::twitch::Twitch,
+    follows: Vec<Instant>,
     was_online: bool,
     last_alert: Option<Instant>,
     next_uid: u64,
@@ -353,6 +356,8 @@ impl Shared {
             },
             conn: Conn::Connecting,
             chaos: crate::chaos::Engine::new(),
+            twitch: crate::twitch::Twitch::new(),
+            follows: Vec::new(),
             was_online: false,
             last_alert: None,
             next_uid: 1,
@@ -497,7 +502,8 @@ impl Shared {
         } else if let Some((tipper, amount)) = self.chaos.tip(&m.login(), &said) {
             self.chaos_event(&key, crate::chaos::Kind::Money, self.chaos.worth(amount), &tipper, &format!("tipped {amount}"));
         } else if let Some(follower) = self.chaos.follow(&m.login(), &said) {
-            if self.chaos.first_follow(&key, &follower) {
+            // straight from Twitch is quicker and surer than a bot's word
+            if !self.twitch.covers(&key) && self.chaos.first_follow(&key, &follower) {
                 self.chaos_event(&key, crate::chaos::Kind::Follow, 1.0, &follower, "followed");
             }
         }
@@ -506,9 +512,34 @@ impl Shared {
     /// Something a Chaos Keys rule can react to happened in this channel. When a rule matches,
     /// a line in chat says so: here if its keys have to wait, or once they're pressed.
     pub fn chaos_event(&mut self, key: &str, kind: crate::chaos::Kind, amount: f64, who: &str, what: &str) {
-        if let Some(title) = self.chaos.event(key, kind, amount, &format!("{who} {what}")) {
+        self.chaos_run(key, kind, amount, "", &format!("{who} {what}"));
+    }
+
+    fn chaos_run(&mut self, key: &str, kind: crate::chaos::Kind, amount: f64, reward: &str, what: &str) {
+        if let Some(title) = self.chaos.event(key, kind, amount, reward, what) {
             self.add_notice(key, title, None, None);
         }
+    }
+
+    /// Twitch says someone followed the signed-in channel.
+    pub fn twitch_follow(&mut self, key: &str, login: &str, name: &str) {
+        if !self.chaos.first_follow(key, login) {
+            return;
+        }
+        // a wave of fake followers doesn't get to bury the chat
+        let now = Instant::now();
+        self.follows.retain(|t| now - *t < Duration::from_secs(10));
+        if self.follows.len() < 10 {
+            self.follows.push(now);
+            self.add_notice(key, format!("💜 {name} followed"), None, None);
+        }
+        self.chaos_run(key, crate::chaos::Kind::Follow, 1.0, "", &format!("{name} followed"));
+    }
+
+    /// Twitch says someone spent channel points in the signed-in channel.
+    pub fn twitch_redeem(&mut self, key: &str, name: &str, r: &crate::twitch::Reward) {
+        self.add_notice(key, format!("✨ {name} redeemed {} ({} points)", r.title, r.cost), None, None);
+        self.chaos_run(key, crate::chaos::Kind::Points, r.cost as f64, &r.id, &format!("{name} redeemed {}", r.title));
     }
 
     /// Lines from the key presser: what it pressed, or why it didn't.

@@ -13,6 +13,7 @@ mod press;
 mod settings;
 mod sound;
 mod tiktok;
+mod twitch;
 mod ui;
 mod update;
 mod util;

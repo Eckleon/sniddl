@@ -82,6 +82,11 @@ pub fn sounds_dir() -> PathBuf {
     dir().join("sounds")
 }
 
+/// The Twitch sign-in, encrypted (see twitch.rs). Kept apart from the settings.
+pub fn twitch_file() -> PathBuf {
+    dir().join("twitch.bin")
+}
+
 fn file() -> PathBuf {
     dir().join("sniddl-native.json")
 }
