@@ -1848,6 +1848,17 @@ impl App {
                 }
             }
 
+            if game.is_valorant() {
+                ui.add_space(4.0);
+                let text = if game.clicks() {
+                    "Turn off rules that click: Riot permanently bans accounts for auto-clicking, and Valorant may ignore the clicks anyway. Key rules can be a risk too, so use them at your own risk."
+                } else {
+                    "Riot can suspend or ban accounts for programs that press keys for you. Use this at your own risk, and not in Ranked."
+                };
+                ui.label(RichText::new(text).small().color(warn));
+                ui.hyperlink_to(RichText::new("Riot's rules").small(), "https://support.riotgames.com/en-us/valorant/account/third-party-applications");
+            }
+
             let mut delete = None;
             let for_test = chaos::Game { rules: Vec::new(), ..game.clone() };
             for rule in &mut game.rules {
@@ -1996,7 +2007,7 @@ impl App {
                         if rule.vk != 0 {
                             let click = rule.keys().last().is_some_and(|vk| chaos::MOUSE.iter().any(|(m, _)| m == vk));
                             ui.checkbox(&mut rule.again, if click { "Keep clicking" } else { "Keep pressing" })
-                                .on_hover_text("Clicks again and again instead of holding. For guns that fire once per click, like most pistols.\nSome games treat repeated clicks as a macro: check your game's rules first.");
+                                .on_hover_text("Clicks again and again instead of holding.\nSome games ban this as an auto-clicker, Valorant among them: check your game's rules first.");
                         }
                     });
                     ui.horizontal(|ui| {

@@ -199,6 +199,14 @@ impl Game {
     pub fn guard(&self) -> Guard {
         Guard::new(&self.exe, &self.window)
     }
+    /// Riot bans accounts for auto-clicking, so the panel warns about it.
+    pub fn is_valorant(&self) -> bool {
+        [&self.name, &self.window, &self.exe].iter().any(|s| s.to_lowercase().contains("valorant"))
+    }
+    /// Whether a rule that's on presses a mouse button.
+    pub fn clicks(&self) -> bool {
+        self.rules.iter().any(|r| r.on && r.keys().iter().any(|vk| MOUSE.iter().any(|(m, _)| m == vk)))
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -885,5 +893,15 @@ mod tests {
         let mut ctrl = Rule { vk: 0xA2, ..Rule::default() };
         ctrl.add_key();
         assert!(!ctrl.then);
+    }
+
+    #[test]
+    fn knows_when_valorant_rules_click() {
+        let mut g = Game { exe: "VALORANT-Win64-Shipping.exe".into(), ..Game::default() };
+        assert!(g.is_valorant() && !g.clicks() && !Game { name: "Rust".into(), ..Game::default() }.is_valorant());
+        g.rules.push(Rule { vk: 0x45, more: vec![Extra { vk: 0x01, key: "Left click".into() }], ..Rule::default() });
+        assert!(g.clicks());
+        g.rules[0].on = false;
+        assert!(!g.clicks());
     }
 }

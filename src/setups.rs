@@ -1,6 +1,7 @@
 //! Ready-made Chaos Keys games, and codes for sharing one's own.
 //!
 //! Setups only use keys each game's published list of defaults gives; leave out any that aren't sure.
+//! Valorant's has no clicks: Riot bans auto-clickers.
 use crate::chaos::{key_name, Extra, Game, Kind, Rule, MAX_COMBO};
 
 const SPACE: u16 = 0x20;
@@ -33,7 +34,7 @@ pub const SETUPS: [Setup; 7] = [
             ("Reload", Bits, 50.0, k('R'), 0.0, 10),
             ("Knife out", Bits, 100.0, k('3'), 0.0, 10),
             ("Drop weapon", Bits, 200.0, k('G'), 0.0, 20),
-            ("Spray", Bits, 300.0, CLICK, 2.0, 20),
+            ("Crouch", Bits, 300.0, L_CTRL, 3.0, 20),
             ("Use ultimate", Bits, 1000.0, k('X'), 0.0, 60),
             ("Drop weapon", Money, 5.0, k('G'), 0.0, 20),
             ("Crouch", Sub, 0.0, L_CTRL, 3.0, 10),
@@ -239,6 +240,7 @@ mod tests {
     fn setups_are_ready_to_use() {
         for s in &SETUPS {
             let g = s.game();
+            assert!(!g.is_valorant() || !g.clicks(), "clicking can get a Valorant account banned");
             assert!(g.guard() != Default::default(), "{} would press keys in any window", s.name);
             for r in &g.rules {
                 assert!(allowed(r.vk) && !r.key.is_empty(), "{}: {}", s.name, r.name);
