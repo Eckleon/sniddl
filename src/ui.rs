@@ -172,6 +172,8 @@ pub struct App {
     chaos_capture: Option<(u32, usize, bool)>,
     chaos_bots_input: String,
     chaos_open: bool, // the Chaos Keys panel
+    chaos_adding: bool, // choosing what game to add
+    chaos_code: String,
 }
 
 const BOLD: &str = "bold";
@@ -219,6 +221,8 @@ impl App {
             chaos_pause_pick: None,
             chaos_windows: Default::default(),
             chaos_capture: None,
+            chaos_adding: false,
+            chaos_code: if cfg!(debug_assertions) { std::env::var("SNIDDL_CHAOS_CODE").unwrap_or_default() } else { String::new() },
             chaos_open: cfg!(debug_assertions) && std::env::var_os("SNIDDL_OPEN_CHAOS").is_some(),
             chaos_bots_input: settings.chaos.tip_bots.join(", "),
             shared: shared.clone(),
@@ -1770,7 +1774,6 @@ impl App {
 
         section(ui, p, "GAMES");
         let mut select = None;
-        let mut add_game = false;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             for g in &cfg.games {
@@ -1780,20 +1783,17 @@ impl App {
                     select = Some(g.id);
                 }
             }
-            if ui.add(Button::new("+ Add a game").min_size(vec2(0.0, 28.0))).clicked() {
-                add_game = true;
+            if !cfg.games.is_empty() && ui.add(Button::new("+ Add a game").selected(self.chaos_adding).min_size(vec2(0.0, 28.0))).clicked() {
+                self.chaos_adding = !self.chaos_adding;
             }
         });
         if let Some(id) = select {
             cfg.selected = id;
             self.chaos_capture = None;
+            self.chaos_adding = false;
         }
-        if add_game {
-            cfg.add_game();
-            self.chaos_capture = None;
-        }
-        if cfg.games.is_empty() {
-            hint(ui, p, "Add a game, like Valorant, Minecraft or Rust. Each one keeps its own rules and keys.");
+        if self.chaos_adding || cfg.games.is_empty() {
+            self.add_game_ui(ui, &mut cfg);
         } else if cfg.games.len() > 1 {
             hint(ui, p, "The picked game's rules run. A game with its window picked takes over by itself while it's in front.");
         }
@@ -2014,6 +2014,17 @@ impl App {
                     let id = game.add_rule();
                     self.chaos_capture = Some((id, 0, false));
                 }
+                if game.rules.iter().any(|r| r.vk != 0) {
+                    let key = egui::Id::new("chaos-shared");
+                    let now = ui.input(|i| i.time);
+                    let copied = ui.data(|d| d.get_temp::<f64>(key)).is_some_and(|t| now - t < 2.0);
+                    let b = Button::new(if copied { "Copied" } else { "Share" }).min_size(vec2(0.0, 28.0));
+                    if ui.add(b).on_hover_text("Copies this game's rules as a code. Another streamer can paste it under Add a game.").clicked() {
+                        ui.ctx().copy_text(crate::setups::to_code(game));
+                        ui.data_mut(|d| d.insert_temp(key, now));
+                        ui.ctx().request_repaint_after(Duration::from_millis(2100));
+                    }
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let r = ui.add(Button::new(RichText::new("Delete game").color(p.muted)).frame(false)).on_hover_text("Double-click to delete this game and its rules.");
                     if r.double_clicked() {
@@ -2086,6 +2097,52 @@ impl App {
         row(ui, "Stays for", |ui| {
             ui.add(egui::DragValue::new(&mut a.secs).range(2.0..=15.0).speed(0.1).max_decimals(0).suffix(" s"));
         });
+    }
+
+    /// Choosing a game to add: a ready-made one, a shared one, or an empty one.
+    fn add_game_ui(&mut self, ui: &mut Ui, cfg: &mut crate::chaos::Cfg) {
+        let p = &self.pal.clone();
+        let mut done = false;
+        ui.add_space(4.0);
+        hint(ui, p, "Pick a game to start with ready-made rules. They use the game's default keys, and you can change anything.");
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            for s in &crate::setups::SETUPS {
+                if ui.add(Button::new(s.name).min_size(vec2(0.0, 28.0))).clicked() {
+                    cfg.add_ready(s.game());
+                    done = true;
+                }
+            }
+            if ui.add(Button::new("Empty game").min_size(vec2(0.0, 28.0))).on_hover_text("No rules yet: add your own").clicked() {
+                cfg.add_game();
+                done = true;
+            }
+        });
+        ui.add(TextEdit::singleline(&mut self.chaos_code).hint_text(RichText::new("Or paste a code someone shared").color(p.muted)).desired_width(f32::INFINITY));
+        if !self.chaos_code.trim().is_empty() {
+            match crate::setups::from_code(&self.chaos_code) {
+                Some(game) => {
+                    let n = game.rules.len();
+                    ui.horizontal(|ui| {
+                        if ui.add(Button::new("Add it").min_size(vec2(0.0, 28.0))).clicked() {
+                            cfg.add_ready(game.clone());
+                            done = true;
+                        }
+                        let name = if game.name.is_empty() { "Shared game" } else { &game.name };
+                        ui.add(egui::Label::new(RichText::new(format!("{name}, {n} rule{}", if n == 1 { "" } else { "s" })).color(p.muted)).truncate());
+                    });
+                    hint(ui, p, "Look over its rules and keys before you go live.");
+                }
+                None => {
+                    ui.label(RichText::new("That isn't a complete Sniddl code. Copy all of it and try again.").small().color(rgb(0xf59e0b)));
+                }
+            }
+        }
+        if done {
+            self.chaos_adding = false;
+            self.chaos_code.clear();
+            self.chaos_capture = None;
+        }
     }
 
     /// The list of rules viewers see in OBS.

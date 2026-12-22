@@ -223,6 +223,17 @@ impl Cfg {
         id
     }
 
+    /// Adds a ready-made or shared game and picks it.
+    pub fn add_ready(&mut self, mut game: Game) {
+        let id = self.add_game();
+        let name = if game.name.is_empty() { "Shared game".to_string() } else { game.name.clone() };
+        // a second set for the same game: "Valorant 2"
+        let taken = |n: &str| self.games.iter().any(|g| g.name.trim().eq_ignore_ascii_case(n));
+        game.name = std::iter::once(name.clone()).chain((2..).map(|i| format!("{name} {i}"))).find(|n| !taken(n)).unwrap();
+        game.id = id;
+        *self.games.last_mut().unwrap() = game;
+    }
+
     /// Settings saved before games existed had one list of rules: they become the first game.
     pub fn migrate(&mut self) {
         if !self.rules.is_empty() || !self.window.is_empty() {
@@ -239,9 +250,10 @@ impl Cfg {
         }
     }
 
-    /// The game whose window this is.
+    /// The game whose window this is: the selected one, if there are several sets for it.
     fn game_in(&self, front: &Win) -> Option<&Game> {
-        self.games.iter().find(|g| !g.guard().any() && g.guard().allows(front))
+        let is_it = |g: &&Game| !g.guard().any() && g.guard().allows(front);
+        self.games.iter().find(|g| g.id == self.selected).filter(is_it).or_else(|| self.games.iter().find(is_it))
     }
 
     /// The game whose rules run right now: the one whose window is in front, else the one that
@@ -817,5 +829,18 @@ mod tests {
         assert_eq!((ctl.alerts.pages(), ctl.alerts.menu_pages() >= 1), (0, true));
         cfg.lock().unwrap().enabled = false;
         read_to(&mut page, "\"rules\":[]");
+    }
+
+    #[test]
+    fn two_sets_for_one_game() {
+        let mut c = Cfg::default();
+        let ready = || crate::setups::SETUPS[0].game();
+        c.add_ready(ready());
+        c.add_ready(ready());
+        assert_eq!(c.games.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Valorant", "Valorant 2"]);
+        let there = Win { title: "VALORANT  ".into(), exe: "VALORANT-Win64-Shipping.exe".into() };
+        assert_eq!(c.game_for(&there, 0).unwrap().name, "Valorant 2");
+        c.selected = c.games[0].id;
+        assert_eq!(c.game_for(&there, 0).unwrap().name, "Valorant");
     }
 }
