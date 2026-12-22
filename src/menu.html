@@ -18,6 +18,16 @@
   li.cool .name, li.cool .price, .paused li { opacity: .45; }
   .bar { position: absolute; left: 0; bottom: 0; height: .16em; width: 100%; transform-origin: left; transform: scaleX(0); background: #a78bfa; }
 
+  /* Vertical: always 9:16, rows share the height, the price goes under the name */
+  .tall { --w: min(100vw, 56.25vh); width: var(--w); height: calc(var(--w) * 16 / 9); margin: 0 auto; display: flex; flex-direction: column; }
+  #menu.tall { font-size: calc(var(--w) * .075 * var(--fit, 1)); }
+  .tall h1 { text-align: center; }
+  .tall ul { flex: 1; min-height: 0; grid-auto-rows: minmax(min-content, calc(var(--w) * .3)); align-content: start; }
+  .tall li { display: grid; grid-template-columns: 1fr auto; align-content: center; gap: .15em .5em; }
+  .tall .name { grid-area: 1 / 1; }
+  .tall .price { grid-area: 2 / 1; justify-self: start; max-width: 100%; }
+  .tall .left { grid-area: 1 / 2 / 3 / 3; align-self: center; font-size: 1.3em; }
+
   .card { background: #15131f; border: .14em solid #8b5cf6; border-radius: .9em; }
   .card li { background: #231f33; }
   .card .price { color: #15131f; background: #c4b5fd; padding: .15em .5em; border-radius: .4em; }
@@ -57,7 +67,7 @@
       return { li, left, bar, end: now + r.left, total: r.total };
     });
     list.replaceChildren(...rows.map(r => r.li));
-    box.className = m.style + (m.paused ? ' paused' : '') + (rows.length ? ' show' : '');
+    box.className = m.style + (m.shape === 'tall' ? ' tall' : '') + (m.paused ? ' paused' : '') + (rows.length ? ' show' : '');
     tick();
     fit();
   }
@@ -66,7 +76,7 @@
   function fit() {
     for (let f = 1; f > .3; f -= .04) {
       box.style.setProperty('--fit', f);
-      if (box.offsetHeight <= innerHeight) break;
+      if (box.offsetHeight <= innerHeight + 1 && list.scrollHeight <= list.clientHeight + 1) break;
     }
   }
 

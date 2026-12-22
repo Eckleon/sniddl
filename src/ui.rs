@@ -2097,17 +2097,19 @@ impl App {
             hint(ui, p, "Viewers see what they can set off, like “100 bits · Drop weapon”. It follows your rules, so there's no picture to update.");
             return;
         }
+        let size = if a.menu_shape == "tall" { "540 × 960" } else { "400 × 600" };
         let see = ("See it", "Opens the menu in your browser");
-        let Some(clicked) = obs_link(ui, p, a, a.menu_link(), alerts.menu_pages(), alerts.blocked(), "400 × 600", see) else { return };
+        let Some(clicked) = obs_link(ui, p, a, a.menu_link(), alerts.menu_pages(), alerts.blocked(), size, see) else { return };
         if clicked {
             platform::open_url(&a.menu_link());
         }
         ui.add_space(4.0);
+        seg(ui, &mut a.menu_shape, &crate::alert::SHAPES);
         seg(ui, &mut a.menu_style, &crate::alert::STYLES);
         row(ui, "Title", |ui| {
             ui.add(TextEdit::singleline(&mut a.menu_title).hint_text("No title").char_limit(60).desired_width(210.0));
         });
-        hint(ui, p, "Shows the rules that are on for the game you're playing. Rules count down while they cool off.");
+        hint(ui, p, &format!("Set the source to {size} in OBS. Shows the rules that are on for the game you're playing. Rules count down while they cool off."));
     }
 
     /// Connect Twitch: signing in, and what it found.

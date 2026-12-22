@@ -306,7 +306,7 @@ fn menu(cfg: &Cfg, ctl: &Ctl, front: &Win, now: Instant, start: Instant) -> Valu
             json!({ "name": if name.is_empty() { r.label() } else { name.into() }, "price": r.price(&cfg.currency), "end": end, "total": cooldown.as_millis() as u64 })
         })
         .collect();
-    json!({ "title": cfg.alert.menu_title.trim(), "style": cfg.alert.menu_style, "paused": ctl.paused(), "rules": rules })
+    json!({ "title": cfg.alert.menu_title.trim(), "style": cfg.alert.menu_style, "shape": cfg.alert.menu_shape, "paused": ctl.paused(), "rules": rules })
 }
 
 /// What happened to an event that reached a rule.

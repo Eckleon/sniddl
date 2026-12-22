@@ -16,6 +16,7 @@ const MENU: usize = 1;
 /// Each page: where it is, where its line is, and the page itself
 const PAGES: [(&str, &str, &str); 2] = [("/alert", "/events", include_str!("alert.html")), ("/menu", "/menu-events", include_str!("menu.html"))];
 pub const STYLES: [(&str, &str); 3] = [("card", "Card"), ("bold", "Bold"), ("neon", "Neon")];
+pub const SHAPES: [(&str, &str); 2] = [("list", "List"), ("tall", "Vertical 9:16")];
 pub const SOUNDS: [(&str, &str); 4] = [("chime", "Chime"), ("pop", "Pop"), ("boom", "Boom"), ("none", "No sound")];
 /// More pages than this at once is a mistake somewhere.
 const MAX_PAGES: usize = 8;
@@ -31,6 +32,7 @@ pub struct AlertCfg {
     /// The menu of rules, on or off, how it looks and what it's called
     pub menu: bool,
     pub menu_style: String,
+    pub menu_shape: String,
     pub menu_title: String,
     /// Part of the links pasted into OBS, so it stays the same once it works.
     pub port: u16,
@@ -38,7 +40,7 @@ pub struct AlertCfg {
 
 impl Default for AlertCfg {
     fn default() -> Self {
-        Self { on: false, style: "card".into(), sound: "chime".into(), volume: 0.5, secs: 5.0, menu: false, menu_style: "card".into(), menu_title: "Mess with my game".into(), port: 47331 }
+        Self { on: false, style: "card".into(), sound: "chime".into(), volume: 0.5, secs: 5.0, menu: false, menu_style: "card".into(), menu_shape: "list".into(), menu_title: "Mess with my game".into(), port: 47331 }
     }
 }
 
