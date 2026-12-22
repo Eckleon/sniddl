@@ -100,4 +100,16 @@ export function describe(game) {
 
 export const clicks = game => game.rules.some(r => [r.vk, ...(r.more ?? []).map(e => e.vk)].some(vk => MOUSE.has(vk)));
 
-export const searchText = (...parts) => parts.join(" ").toLowerCase();
+const LINK = /https?:|www\.|\b[\w-]+\.(com|net|org|gg|tv|io|co|ru|xyz|link|me|ly|shop|site|app|live)\b/i;
+export const hasLink = (...names) => names.some(s => LINK.test(s));
+
+/** A code people uploaded, from its GitHub issue. Null for anything that shouldn't be shown. */
+export function fromIssue(issue) {
+  const game = readCode(String(issue?.body ?? "").match(/SNIDDL1-[\w+/=]+/)?.[0]);
+  const title = clean(issue?.title, 60);
+  if (!game || !game.name || !title || issue.pull_request) return null;
+  // three people gave it a thumbs down
+  if (issue.reactions?.["-1"] >= 3) return null;
+  if (hasLink(title, game.name, ...game.rules.map(r => r.name))) return null;
+  return { game, title, author: clean(issue.user?.login, 40), url: String(issue.html_url ?? "") };
+}

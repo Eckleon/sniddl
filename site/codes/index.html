@@ -49,7 +49,7 @@ input::placeholder, textarea::placeholder { color: #9a95aa; }
 .save label { display: block; font-weight: 600; font-size: 15px; }
 .save label > :is(input, textarea) { margin-top: 5px; font-weight: 400; font-size: 16px; }
 .save textarea { height: 92px; resize: vertical; font: 13.5px "Cascadia Mono", Consolas, monospace; display: block; }
-.fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin: 16px 0 20px; }
+.fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 16px 0 20px; }
 .save .row { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
 .say { font-size: 15px; }
 .bad { color: #fca5a5; }
@@ -117,14 +117,13 @@ footer a { color: var(--soft); }
 
   <form class="save" id="save" hidden>
     <h2>Upload your code</h2>
-    <p>In Sniddl, open 🎲 and click <b>Share</b> under your game's rules. That copies your code. Paste it here, and everyone can find it and use it.</p>
+    <p>In Sniddl, open 🎲 and click <b>Share</b> under your game's rules. That copies your code. Paste it here, and everyone can find it and use it. The last step is on GitHub, so you need a free account there.</p>
     <label>Your code<textarea id="code" required spellcheck="false" placeholder="SNIDDL1-…"></textarea></label>
     <div class="fields">
       <label>Game<input id="game" required maxlength="40" placeholder="Minecraft"></label>
       <label>Name for your code<input id="title" required maxlength="60" placeholder="Hardcore chaos"></label>
-      <label>Your name (optional)<input id="author" maxlength="30" placeholder="Shown next to your code"></label>
     </div>
-    <div class="row"><button class="btn" id="send">Upload</button><span class="say" id="say" role="status"></span></div>
+    <div class="row"><button class="btn" id="send">Continue on GitHub</button><span class="say" id="say" role="status"></span></div>
   </form>
 
   <p class="status" id="status" role="status">Loading codes…</p>
@@ -139,7 +138,7 @@ footer a { color: var(--soft); }
       <li>Look over the keys and prices, and change anything you want.</li>
     </ol>
     <h2>Share yours</h2>
-    <p>In Sniddl, click 🎲 and press <b>Share</b> under your game's rules. Then press <b>Upload your code</b> at the top of this page and paste it. No account needed.</p>
+    <p>In Sniddl, click 🎲 and press <b>Share</b> under your game's rules. Then press <b>Upload your code</b> at the top of this page and paste it. You need a free GitHub account, and your GitHub name is shown next to your code. To take it down, close it on GitHub.</p>
     <p>You need Sniddl 0.7.0 or newer. Codes are made by other people, so check your game's rules first: some games ban tools like this, and automatic mouse clicks in Valorant are against Riot's TOS.</p>
   </section>
 </main>
@@ -151,137 +150,168 @@ footer a { color: var(--soft); }
   </div>
 </footer>
 
-<script>
-(() => {
-  const $ = id => document.getElementById(id);
-  // Everything here was typed by strangers, so it only ever goes in as text.
-  const el = (tag, cls, text) => {
-    const e = document.createElement(tag);
-    if (cls) e.className = cls;
-    if (text != null) e.textContent = text;
-    return e;
+<script type="module">
+import { clean, clicks, describe, fromIssue, hasLink, readCode, writeCode } from "./code.js";
+import starter from "./starter.js";
+
+const REPO = "Eckleon/sniddl";
+const PAGE = 20, FEW = 5, KEEP = 5 * 60_000;
+const $ = id => document.getElementById(id);
+// Everything here was typed by strangers, so it only ever goes in as text.
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+};
+
+let all = [], shown = PAGE, trouble = "";
+
+// People upload codes as GitHub issues with the label "chaos-code". Closing one takes it down.
+async function uploads() {
+  try {
+    const kept = JSON.parse(sessionStorage.getItem("codes"));
+    if (Date.now() - kept.at < KEEP) return kept.issues;
+  } catch {}
+  const issues = [];
+  for (let page = 1; page <= 10; page++) {
+    const res = await fetch(`https://api.github.com/repos/${REPO}/issues?labels=chaos-code&state=open&per_page=100&page=${page}`);
+    if (!res.ok) throw new Error(res.status);
+    const some = await res.json();
+    issues.push(...some.map(({ title, body, user, html_url, reactions, pull_request }) =>
+      ({ title, body, user: { login: user?.login }, html_url, reactions: { "-1": reactions?.["-1"] }, pull_request: !!pull_request })));
+    if (some.length < 100) break;
+  }
+  try { sessionStorage.setItem("codes", JSON.stringify({ at: Date.now(), issues })); } catch {}
+  return issues;
+}
+
+function ready(c) {
+  const code = writeCode(c.game), rules = describe(c.game);
+  return { ...c, code, rules, clicks: clicks(c.game), game: c.game.name, search: [c.game.name, c.title, c.author, ...rules.map(r => r.name)].join(" ").toLowerCase() };
+}
+
+function card(c) {
+  const li = el("li"), about = el("div");
+  about.append(el("h2", "", c.title), el("p", "by", `${c.game} · by ${c.author}`));
+  if (c.clicks) about.append(el("p", "warn", /valorant/i.test(c.game + c.title) ? "Automatic mouse clicks are against Riot's TOS and can get you banned." : "Uses mouse clicks. Some games ban that."));
+
+  const what = el("div"), table = el("table", "rules"), body = el("tbody");
+  table.append(body);
+  c.rules.forEach((r, i) => {
+    const tr = el("tr");
+    tr.append(el("td", "", r.when), el("td", "", r.name || "Rule"), el("td", "", r.keys));
+    tr.hidden = i >= FEW;
+    body.append(tr);
+  });
+  what.append(table);
+  if (c.rules.length > FEW) {
+    const rest = el("button", "link rulesmore", `Show all ${c.rules.length} rules`);
+    rest.onclick = () => { for (const tr of body.rows) tr.hidden = false; rest.remove(); };
+    what.append(rest);
+  }
+
+  const act = el("div", "act"), copy = el("button", "btn", "Copy code");
+  copy.setAttribute("aria-label", `Copy code: ${c.title}, ${c.game}`);
+  copy.onclick = async () => {
+    try { await navigator.clipboard.writeText(c.code); copy.textContent = "Copied"; }
+    catch { prompt("Copy this code:", c.code); }
+    setTimeout(() => (copy.textContent = "Copy code"), 1800);
   };
-  const FEW = 5;
-  let page = 0, asked = 0;
-
-  function card(c) {
-    const li = el("li"), about = el("div");
-    about.append(el("h2", "", c.title), el("p", "by", c.game + (c.author ? ` · by ${c.author}` : "")));
-    if (c.clicks) about.append(el("p", "warn", /valorant/i.test(c.game + c.title) ? "Automatic mouse clicks are against Riot's TOS and can get you banned." : "Uses mouse clicks. Some games ban that."));
-
-    const what = el("div"), table = el("table", "rules"), body = el("tbody");
-    table.append(body);
-    c.rules.forEach((r, i) => {
-      const tr = el("tr");
-      tr.append(el("td", "", r.when), el("td", "", r.name || "Rule"), el("td", "", r.keys));
-      tr.hidden = i >= FEW;
-      body.append(tr);
-    });
-    what.append(table);
-    if (c.rules.length > FEW) {
-      const all = el("button", "link rulesmore", `Show all ${c.rules.length} rules`);
-      all.onclick = () => { for (const tr of body.rows) tr.hidden = false; all.remove(); };
-      what.append(all);
-    }
-
-    const act = el("div", "act"), copy = el("button", "btn", "Copy code"), report = el("button", "link", "Report");
-    copy.setAttribute("aria-label", `Copy code: ${c.title}, ${c.game}`);
-    copy.onclick = async () => {
-      try { await navigator.clipboard.writeText(c.code); copy.textContent = "Copied"; }
-      catch { prompt("Copy this code:", c.code); }
-      setTimeout(() => (copy.textContent = "Copy code"), 1800);
-    };
+  act.append(copy);
+  if (c.url?.startsWith(`https://github.com/${REPO}/issues/`)) {
+    const report = el("button", "link", "Report");
     report.setAttribute("aria-label", `Report: ${c.title}, ${c.game}`);
-    report.onclick = async () => {
-      if (!confirm(`Report "${c.title}" as spam, offensive or harmful?`)) return;
-      report.disabled = true;
-      const r = await send("/api/codes/report", { id: c.id });
-      report.textContent = r.error ? "Try later" : "Reported";
+    report.onclick = () => {
+      if (confirm(`Report "${c.title}" on GitHub?\n\nReact to it there with 👎. Three of those hide it here.`)) window.open(c.url, "_blank", "noopener");
     };
-    act.append(copy, report);
-    li.append(about, what, act);
-    return li;
+    act.append(report);
   }
+  li.append(about, what, act);
+  return li;
+}
 
-  async function send(url, body) {
-    try {
-      const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-      return await r.json();
-    } catch {
-      return { error: "Couldn't reach sniddl.com. Check your connection and try again." };
-    }
+function draw() {
+  const q = clean($("q").value, 80), words = q.toLowerCase().split(/\s+/).filter(Boolean);
+  const found = all.filter(c => words.every(w => c.search.includes(w)));
+  $("codes").replaceChildren(...found.slice(0, shown).map(card));
+  $("more").hidden = found.length <= shown;
+  const n = found.length;
+  $("status").textContent = (n ? `${n} code${n === 1 ? "" : "s"}${q ? ` for "${q}"` : ""}` : `No codes for "${q}" yet. Be the first to upload one.`) + trouble;
+
+  const count = new Map();
+  for (const c of all) {
+    const key = c.game.toLowerCase(), g = count.get(key) ?? { name: c.game, n: 0 };
+    g.n++;
+    count.set(key, g);
   }
+  $("games").replaceChildren(...[...count.values()].sort((a, b) => b.n - a.n || a.name.localeCompare(b.name)).slice(0, 10).map(g => {
+    const b = el("button", "", g.name), on = q.toLowerCase() === g.name.toLowerCase();
+    b.type = "button";
+    b.setAttribute("aria-pressed", on);
+    b.onclick = () => { $("q").value = on ? "" : g.name; search(); };
+    return b;
+  }));
+}
 
-  async function load(next) {
-    const mine = ++asked, q = $("q").value.trim();
-    page = next ? page + 1 : 0;
-    let r;
-    try {
-      const res = await fetch(`/api/codes?${new URLSearchParams({ q, page })}`);
-      if (!res.ok) throw 0;
-      r = await res.json();
-    } catch {
-      if (mine !== asked) return;
-      if (next) page--;
-      $("status").textContent = "Couldn't load the codes. Try again in a moment.";
-      return;
-    }
-    if (mine !== asked) return; // a newer search is on its way
-    if (!next) $("codes").replaceChildren();
-    $("codes").append(...r.codes.map(card));
-    $("more").hidden = !r.more;
-    const n = $("codes").children.length;
-    $("status").textContent = n ? `${n}${r.more ? "+" : ""} code${n === 1 && !r.more ? "" : "s"}${q ? ` for "${q}"` : ""}` : q ? `No codes for "${q}" yet. Be the first to upload one.` : "No codes yet. Be the first to upload one.";
-    $("games").replaceChildren(...r.games.map(g => {
-      const b = el("button", "", g), on = q.toLowerCase() === g.toLowerCase();
-      b.type = "button";
-      b.setAttribute("aria-pressed", on);
-      b.onclick = () => { $("q").value = on ? "" : g; go(); };
-      return b;
-    }));
+function search() {
+  const q = $("q").value.trim();
+  history.replaceState(null, "", q ? `?q=${encodeURIComponent(q)}` : location.pathname);
+  shown = PAGE;
+  draw();
+}
+let wait;
+$("q").oninput = () => { clearTimeout(wait); wait = setTimeout(search, 150); };
+$("find").onsubmit = e => { e.preventDefault(); clearTimeout(wait); search(); };
+$("more").onclick = () => { shown += PAGE; draw(); };
+
+$("open").onclick = () => {
+  const show = $("save").hidden;
+  $("save").hidden = !show;
+  $("open").setAttribute("aria-expanded", show);
+  if (show) $("code").focus();
+};
+// the game's name is in the code already
+$("code").oninput = () => {
+  const game = readCode($("code").value);
+  if (game && !$("game").value) $("game").value = game.name;
+};
+$("save").onsubmit = async e => {
+  e.preventDefault();
+  const say = (text, bad) => { $("say").textContent = text; $("say").className = bad ? "say bad" : "say"; };
+  const game = readCode($("code").value), title = clean($("title").value, 60);
+  if (!game) return say("That isn't a complete Sniddl code. Click Share in Sniddl and paste all of it.", true);
+  game.name = clean($("game").value, 40);
+  if (!game.name) return say("Which game is it for?", true);
+  if (!title) return say("Give your code a name, so people can find it.", true);
+  if (hasLink(title, game.name, ...game.rules.map(r => r.name))) return say("Names can't have links in them.", true);
+  const code = writeCode(game);
+  if (all.some(c => c.code === code)) return say("This exact code is already here.", true);
+
+  const url = new URL(`https://github.com/${REPO}/issues/new`);
+  url.search = new URLSearchParams({ template: "chaos-code.yml", title, code });
+  // GitHub turns away very long links: then it's one more paste
+  const long = url.href.length > 7000;
+  if (long) {
+    url.searchParams.delete("code");
+    try { await navigator.clipboard.writeText(code); } catch {}
   }
+  sessionStorage.removeItem("codes");
+  window.open(url, "_blank", "noopener");
+  say(long ? "Your code is copied. Paste it into the Code box on GitHub, then submit it." : "Submit it on GitHub, then refresh this page to see it.");
+};
 
-  function go() {
-    const q = $("q").value.trim();
-    history.replaceState(null, "", q ? `?q=${encodeURIComponent(q)}` : location.pathname);
-    load();
-  }
-  let wait;
-  $("q").oninput = () => { clearTimeout(wait); wait = setTimeout(go, 250); };
-  $("find").onsubmit = e => { e.preventDefault(); clearTimeout(wait); go(); };
-  $("more").onclick = () => load(true);
-
-  $("open").onclick = () => {
-    const show = $("save").hidden;
-    $("save").hidden = !show;
-    $("open").setAttribute("aria-expanded", show);
-    if (show) $("code").focus();
-  };
-  // the game's name is in the code already
-  $("code").oninput = () => {
-    try {
-      const b = atob($("code").value.replace(/[\s`]/g, "").replace(/^SNIDDL1-/, ""));
-      const g = JSON.parse(new TextDecoder().decode(Uint8Array.from(b, c => c.charCodeAt(0))));
-      if (!$("game").value && typeof g.name === "string") $("game").value = g.name.slice(0, 40);
-    } catch {}
-  };
-  $("save").onsubmit = async e => {
-    e.preventDefault();
-    const say = (text, bad) => { $("say").textContent = text; $("say").className = bad ? "say bad" : "say"; };
-    $("send").disabled = true;
-    say("Uploading…");
-    const r = await send("/api/codes", { code: $("code").value, game: $("game").value, title: $("title").value, author: $("author").value });
-    $("send").disabled = false;
-    if (r.error) return say(r.error, true);
-    say("Uploaded. It's in the list now.");
-    for (const id of ["code", "game", "title"]) $(id).value = "";
-    $("q").value = "";
-    go();
-  };
-
-  $("q").value = new URLSearchParams(location.search).get("q") ?? "";
-  load();
-})();
+$("q").value = new URLSearchParams(location.search).get("q") ?? "";
+const own = starter.map(c => ready({ game: readCode(c), title: "Starter setup", author: "Sniddl" }));
+let theirs = [];
+try {
+  const seen = new Set(own.map(c => c.code));
+  theirs = (await uploads()).map(fromIssue).filter(Boolean).map(ready).filter(c => !seen.has(c.code) && seen.add(c.code));
+} catch {
+  trouble = ". Uploaded codes couldn't be loaded right now, so try again in a few minutes.";
+}
+all = [...theirs, ...own];
+draw();
 </script>
 </body>
 </html>

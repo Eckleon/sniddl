@@ -1,0 +1,18 @@
+name: Share a Chaos Keys code
+description: Put your rules on sniddl.com/codes, where other streamers can find them.
+labels: ["chaos-code"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The title above is what people see, like "Hardcore chaos". Press the submit button and your code shows up on [sniddl.com/codes](https://sniddl.com/codes) with your GitHub name.
+        To take it down later, close this issue.
+  - type: textarea
+    id: code
+    attributes:
+      label: Code
+      description: In Sniddl, click 🎲, then Share under your game's rules. That copies your code. Paste it here.
+      placeholder: SNIDDL1-…
+      render: text
+    validations:
+      required: true

@@ -1,9 +1,0 @@
-{
-  // sniddl.com: the pages in site/, and functions/ for the shared Chaos Keys codes
-  "name": "sniddl",
-  "pages_build_output_dir": "site",
-  "compatibility_date": "2026-12-01",
-  "d1_databases": [
-    { "binding": "DB", "database_name": "sniddl-codes", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations" }
-  ]
-}
