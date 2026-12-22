@@ -179,6 +179,8 @@ pub struct Cfg {
     /// The key that pauses and resumes everything, from inside the game.
     pub pause_vk: u16,
     pub pause_key: String,
+    /// The alert viewers see in OBS
+    pub alert: crate::alert::AlertCfg,
     /// Before games: one list of rules and one window. Moved into a game by `migrate`.
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "known_rules")]
     pub rules: Vec<Rule>,
@@ -188,7 +190,7 @@ pub struct Cfg {
 
 impl Default for Cfg {
     fn default() -> Self {
-        Self { enabled: false, channels: Vec::new(), tip_bots: vec!["streamelements".into(), "streamlabs".into()], games: Vec::new(), selected: 0, currency: "USD".into(), pause_vk: PAUSE_KEY, pause_key: "F8".into(), rules: Vec::new(), window: String::new() }
+        Self { enabled: false, channels: Vec::new(), tip_bots: vec!["streamelements".into(), "streamlabs".into()], games: Vec::new(), selected: 0, currency: "USD".into(), pause_vk: PAUSE_KEY, pause_key: "F8".into(), alert: Default::default(), rules: Vec::new(), window: String::new() }
     }
 }
 
@@ -262,6 +264,9 @@ impl Engine {
             self.ctl.pause(false);
         }
         self.ctl.retain(|j| j.report.is_none() || (cfg.enabled && cfg.games.iter().any(|g| g.id == j.rule.0 && g.rules.iter().any(|r| r.id == j.rule.1 && r.on))));
+        if cfg.alert != self.cfg.alert {
+            self.ctl.alerts.set(cfg.alert.clone());
+        }
         self.cfg = cfg;
     }
 
@@ -314,6 +319,7 @@ impl Engine {
         let (game, rule) = self.pick(channel, kind, amount, reward, front)?;
         let (id, now) = ((game.id, rule.id), Instant::now());
         let mut p = make_press(game, rule, now);
+        p.alert.1 = what.to_string();
         p.report = Some((channel.to_string(), format!("{what} → {} ({})", rule.name, rule.label())));
         let name = rule.name.clone();
         let wait = self.ctl.queue.lock().unwrap().wait_for(id, p.cooldown, now);
@@ -391,6 +397,7 @@ fn make_press(game: &Game, rule: &Rule, due: Instant) -> Press {
         game: if game.name.trim().is_empty() { "the game".into() } else { game.name.trim().to_string() },
         due,
         report: None,
+        alert: (rule.name.trim().to_string(), "Test".into()),
         blocked: None,
     }
 }

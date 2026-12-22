@@ -126,6 +126,8 @@ pub struct Press {
     pub due: Instant,
     /// The channel to tell and what happened there. None for the Test button.
     pub report: Option<(String, String)>,
+    /// What the on-stream alert says: the rule ("Drop weapon") and why ("Joey tipped $5")
+    pub alert: (String, String),
     /// When it could have run but its game wasn't in front.
     pub blocked: Option<Instant>,
 }
@@ -194,6 +196,8 @@ pub struct Ctl {
     /// Lines for chat: (channel, text)
     pub reports: Mutex<Vec<(String, String)>>,
     pub ctx: OnceLock<egui::Context>,
+    /// On-stream alerts, shown as a press starts
+    pub alerts: Arc<crate::alert::Alerts>,
 }
 
 impl Ctl {
@@ -283,7 +287,7 @@ pub fn spawn_presser(ctl: Arc<Ctl>) {
         match step {
             Step::Press(p) => {
                 let go = || ctl.stop.load(SeqCst) == turn && (p.guard.any() || p.guard.allows(&self::front()));
-                let ok = press(&p.keys, p.hold, p.gap, &go);
+                let ok = press(&p.keys, p.hold, p.gap, &go, &|| ctl.alerts.show(&p.alert.0, &p.alert.1));
                 ctl.pressing.store(false, SeqCst);
                 if ok {
                     ctl.report(&p, "🎲", "");
@@ -399,7 +403,7 @@ fn nap(d: Duration, go: &dyn Fn() -> bool) -> bool {
 /// the next: E, wait, Left click. Without one, together: each goes down in order, they're held,
 /// then let go in reverse, the way a person presses C + Left click.
 /// Stops as soon as `go` says no, and always lets go of what it pressed.
-fn press(keys: &[u16], hold: Duration, gap: Option<Duration>, go: &dyn Fn() -> bool) -> bool {
+fn press(keys: &[u16], hold: Duration, gap: Option<Duration>, go: &dyn Fn() -> bool, started: &dyn Fn()) -> bool {
     let hold = hold.max(Duration::from_millis(50));
     let mut ok = !keys.is_empty();
     if let Some(gap) = gap {
@@ -408,6 +412,9 @@ fn press(keys: &[u16], hold: Duration, gap: Option<Duration>, go: &dyn Fn() -> b
                 break;
             }
             ok &= send_key(*vk, false);
+            if i == 0 && ok {
+                started();
+            }
             let on = nap(hold, go);
             ok &= send_key(*vk, true);
             if !on {
@@ -420,6 +427,9 @@ fn press(keys: &[u16], hold: Duration, gap: Option<Duration>, go: &dyn Fn() -> b
     for vk in keys {
         ok &= send_key(*vk, false);
         down += 1;
+        if down == 1 && ok {
+            started();
+        }
         if !nap(TICK, go) {
             break;
         }
@@ -438,7 +448,7 @@ mod tests {
     fn job(rule: u32, cooldown: u64, guard: Guard, now: Instant) -> Press {
         Press {
             rule: (1, rule), keys: vec![0x47], gap: None, hold: Duration::ZERO, cooldown: Duration::from_secs(cooldown), guard,
-            label: "G".into(), game: "Valorant".into(), due: now, report: Some(("me".into(), format!("r{rule}"))), blocked: None,
+            label: "G".into(), game: "Valorant".into(), due: now, report: Some(("me".into(), format!("r{rule}"))), alert: Default::default(), blocked: None,
         }
     }
     fn win(title: &str, exe: &str) -> Win {
@@ -520,7 +530,7 @@ mod tests {
     #[test]
     #[ignore]
     fn presses_together() {
-        let t = std::thread::spawn(|| press(&[0x87, 0x86], ms(400), None, &ON));
+        let t = std::thread::spawn(|| press(&[0x87, 0x86], ms(400), None, &ON, &|| {}));
         std::thread::sleep(ms(200));
         assert!(down(0x87) && down(0x86));
         assert!(t.join().unwrap());
@@ -530,7 +540,7 @@ mod tests {
     #[test]
     #[ignore]
     fn presses_one_after_another() {
-        let t = std::thread::spawn(|| press(&[0x86, 0x87], ms(300), Some(ms(300)), &ON));
+        let t = std::thread::spawn(|| press(&[0x86, 0x87], ms(300), Some(ms(300)), &ON, &|| {}));
         std::thread::sleep(ms(150));
         assert!(down(0x86) && !down(0x87));
         std::thread::sleep(ms(300));
@@ -563,5 +573,25 @@ mod tests {
         assert!(down(0x87), "it runs after resuming");
         c.shut_down();
         assert!(!down(0x87), "closing lets go");
+    }
+
+    /// The whole way from a waiting press to the page in OBS, before the keys are let go.
+    #[test]
+    #[ignore = "presses F24 for real"]
+    fn presses_show_an_alert() {
+        use crate::alert::tests::{ask, read_to, server};
+        let (alerts, port) = server();
+        let mut page = ask(port, "/events", &format!("127.0.0.1:{port}"));
+        read_to(&mut page, ":\n\n");
+        let ctl = Arc::new(Ctl { alerts, ..Ctl::default() });
+        spawn_presser(ctl.clone());
+        let mut j = job(1, 0, Guard::default(), Instant::now());
+        (j.keys, j.hold, j.alert) = (vec![0x87], Duration::from_secs(1), ("Drop weapon".into(), "Joey tipped $5".into()));
+        ctl.push(j);
+        let got = read_to(&mut page, "}\n\n");
+        assert!(got.contains("Drop weapon") && got.contains("Joey tipped $5"), "{got}");
+        assert!(ctl.pressing.load(SeqCst), "shown while the key is down, not after");
+        ctl.shut_down();
+        assert!(!ctl.pressing.load(SeqCst));
     }
 }

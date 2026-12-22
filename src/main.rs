@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Sniddl — a light, friendly Twitch chat reader. Native Rust build.
 
+mod alert;
 mod chaos;
 mod demo;
 mod irc;
