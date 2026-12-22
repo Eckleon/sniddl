@@ -10,7 +10,9 @@ pub use crate::press::{open_windows, MOUSE};
 use crate::press::{Ctl, Guard, Press, Win};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
-use std::sync::Arc;
+use serde_json::{json, Value};
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// A donation that would have to wait longer than this for a cooldown is turned down.
@@ -117,6 +119,24 @@ impl Rule {
     pub fn keys(&self) -> Vec<u16> {
         std::iter::once(self.vk).chain(self.more.iter().map(|e| e.vk)).filter(|vk| *vk != 0).take(MAX_COMBO).collect()
     }
+    /// What a viewer does to set it off: "100 bits", "$5", "Raid of 10+".
+    pub fn price(&self, currency: &str) -> String {
+        let n = self.min.round();
+        let some = self.min > 0.0;
+        match self.kind {
+            Kind::Bits if some => format!("{n} bit{}", if self.min == 1.0 { "" } else { "s" }),
+            Kind::Bits => "Any bits".into(),
+            Kind::Money if some => money::price(self.min, currency),
+            Kind::Money => "Any tip".into(),
+            Kind::Sub => "Sub".into(),
+            Kind::Gift => if self.min > 1.0 { format!("{n} gift subs") } else { "Gift sub".into() },
+            Kind::Raid if self.min > 1.0 => format!("Raid of {n}+"),
+            Kind::Raid => "Raid".into(),
+            Kind::Follow => "Follow".into(),
+            Kind::Points if self.reward.is_empty() => "Channel points".into(),
+            Kind::Points => format!("Reward: {}", self.reward_name),
+        }
+    }
     /// "G", "C + Left click", or "E → Left click"
     pub fn label(&self) -> String {
         let sep = if self.then { " → " } else { " + " };
@@ -219,10 +239,74 @@ impl Cfg {
         }
     }
 
-    /// The game whose rules run right now: the one whose window is in front, else the selected one.
-    pub fn game_for(&self, front: &Win) -> Option<&Game> {
-        self.games.iter().find(|g| !g.guard().any() && g.guard().allows(front)).or_else(|| self.games.iter().find(|g| g.id == self.selected))
+    /// The game whose window this is.
+    fn game_in(&self, front: &Win) -> Option<&Game> {
+        self.games.iter().find(|g| !g.guard().any() && g.guard().allows(front))
     }
+
+    /// The game whose rules run right now: the one whose window is in front, else the one that
+    /// last was (`playing`), else the selected one. A selected game that takes any window is
+    /// in front whenever no other game is.
+    pub fn game_for(&self, front: &Win, playing: u32) -> Option<&Game> {
+        let by_id = |id| self.games.iter().find(|g| g.id == id);
+        let selected = by_id(self.selected);
+        let anywhere = selected.is_some_and(|g| g.guard().any());
+        self.game_in(front).or_else(|| by_id(playing).filter(|_| !anywhere)).or(selected)
+    }
+}
+
+/// Notices which game is being played, and keeps the on-stream menu up to date.
+fn spawn_watch(ctl: Arc<Ctl>, cfg: Arc<Mutex<Cfg>>) {
+    let _ = std::thread::Builder::new().name("chaos-watch".into()).stack_size(128 * 1024).spawn(move || {
+        let start = Instant::now();
+        let mut shown = Value::Null;
+        loop {
+            std::thread::sleep(Duration::from_millis(400));
+            let front = crate::press::front();
+            let cfg = cfg.lock().unwrap();
+            if !cfg.enabled && !cfg.alert.menu {
+                continue;
+            }
+            if let Some(g) = cfg.game_in(&front) {
+                ctl.playing.store(g.id, SeqCst);
+            }
+            if !cfg.alert.menu || ctl.alerts.menu_pages() == 0 {
+                continue;
+            }
+            // with the times cooldowns end, so it only changes when something happened
+            let menu = menu(&cfg, &ctl, &front, Instant::now(), start);
+            drop(cfg);
+            if ctl.alerts.take_fresh_menu() || menu != shown {
+                let now = start.elapsed().as_millis() as u64;
+                let mut send = menu.clone();
+                for r in send["rules"].as_array_mut().into_iter().flatten() {
+                    r["left"] = r["end"].as_u64().unwrap_or(0).saturating_sub(now).into();
+                }
+                ctl.alerts.send_menu(&send);
+                shown = menu;
+            }
+        }
+    });
+}
+
+/// What the on-stream menu says: the rules a donation would run right now, cheapest first.
+/// `end` is when a cooldown ends, in milliseconds since `start` (0: it isn't cooling down).
+fn menu(cfg: &Cfg, ctl: &Ctl, front: &Win, now: Instant, start: Instant) -> Value {
+    let game = cfg.game_for(front, ctl.playing.load(SeqCst)).filter(|_| cfg.enabled);
+    let mut rules: Vec<&Rule> = game.iter().flat_map(|g| &g.rules).filter(|r| r.on && !r.keys().is_empty()).collect();
+    let order = |r: &Rule| Kind::ALL.iter().position(|k| *k == r.kind);
+    rules.sort_by(|a, b| order(a).cmp(&order(b)).then(a.min.total_cmp(&b.min)));
+    let q = ctl.queue.lock().unwrap();
+    let rules: Vec<Value> = rules
+        .iter()
+        .map(|r| {
+            let cooldown = Duration::from_secs(r.cooldown as u64);
+            let end = q.cooling((game.map_or(0, |g| g.id), r.id), cooldown, now).map_or(0, |t| t.saturating_duration_since(start).as_millis() as u64);
+            let name = r.name.trim();
+            json!({ "name": if name.is_empty() { r.label() } else { name.into() }, "price": r.price(&cfg.currency), "end": end, "total": cooldown.as_millis() as u64 })
+        })
+        .collect();
+    json!({ "title": cfg.alert.menu_title.trim(), "style": cfg.alert.menu_style, "paused": ctl.paused(), "rules": rules })
 }
 
 /// What happened to an event that reached a rule.
@@ -244,11 +328,13 @@ pub struct Engine {
     pub ctl: Arc<Ctl>,
     /// The pressing threads are running
     started: bool,
+    /// The settings, for the thread that watches which game is played
+    watched: Arc<Mutex<Cfg>>,
 }
 
 impl Engine {
     pub fn new() -> Self {
-        Self { cfg: Cfg::default(), gifts: HashMap::new(), followed: Default::default(), ctl: Default::default(), started: false }
+        Self { cfg: Cfg::default(), gifts: HashMap::new(), followed: Default::default(), ctl: Default::default(), started: false, watched: Default::default() }
     }
 
     /// Takes new settings. Presses still waiting for a rule that's gone or off are dropped, and
@@ -259,7 +345,7 @@ impl Engine {
         } else if self.cfg.enabled {
             self.ctl.stop_now();
         }
-        self.ctl.pause_key.store(if cfg.enabled { cfg.pause_vk as u32 } else { 0 }, std::sync::atomic::Ordering::SeqCst);
+        self.ctl.pause_key.store(if cfg.enabled { cfg.pause_vk as u32 } else { 0 }, SeqCst);
         if !cfg.enabled && self.ctl.paused() {
             self.ctl.pause(false);
         }
@@ -267,6 +353,10 @@ impl Engine {
         if cfg.alert != self.cfg.alert {
             self.ctl.alerts.set(cfg.alert.clone());
         }
+        if cfg.selected != self.cfg.selected {
+            self.ctl.playing.store(0, SeqCst); // picked by hand
+        }
+        *self.watched.lock().unwrap() = cfg.clone();
         self.cfg = cfg;
     }
 
@@ -274,6 +364,7 @@ impl Engine {
         if !std::mem::replace(&mut self.started, true) && !cfg!(test) {
             crate::press::spawn_presser(self.ctl.clone());
             crate::press::spawn_pause_key(self.ctl.clone());
+            spawn_watch(self.ctl.clone(), self.watched.clone());
         }
     }
 
@@ -283,7 +374,7 @@ impl Engine {
         if !self.cfg.enabled || !self.cfg.channels.iter().any(|c| c == channel) {
             return None;
         }
-        let game = self.cfg.game_for(front)?;
+        let game = self.cfg.game_for(front, self.ctl.playing.load(SeqCst))?;
         game.rules
             .iter()
             // a hair under still counts, so rounding can't cost anyone their $5 rule
@@ -302,7 +393,7 @@ impl Engine {
             return None;
         }
         let front = crate::press::front();
-        let game = self.cfg.game_for(&front).map(|g| (g.guard().allows(&front), g.name.clone()));
+        let game = self.cfg.game_for(&front, self.ctl.playing.load(SeqCst)).map(|g| (g.guard().allows(&front), g.name.clone()));
         Some(match self.event_in(channel, kind, amount, reward, what, &front)? {
             Outcome::Refused(rule, why) => format!("⏳ {what}, but {rule} {why}"),
             Outcome::Queued(rule, _) if self.ctl.paused() => format!("⏸ {what} → {rule}, when you resume Chaos Keys"),
@@ -647,5 +738,84 @@ mod tests {
         assert!(e.worth(yen) < 5.0);
         e.cfg.currency = "JPY".into();
         assert_eq!(e.worth(yen), 500.0);
+    }
+
+    fn names(m: &Value) -> Vec<String> {
+        m["rules"].as_array().unwrap().iter().map(|r| format!("{} = {}", r["price"].as_str().unwrap(), r["name"].as_str().unwrap())).collect()
+    }
+
+    #[test]
+    fn the_menu_lists_what_would_run() {
+        let mut e = engine(&[(1, Kind::Money, 5.0, 0), (2, Kind::Bits, 500.0, 10), (3, Kind::Bits, 100.0, 0), (4, Kind::Points, 0.0, 0), (5, Kind::Raid, 10.0, 0), (6, Kind::Bits, 50.0, 0), (7, Kind::Bits, 60.0, 0), (8, Kind::Gift, 5.0, 0)]);
+        let rules = &mut e.cfg.games[0].rules;
+        rules[3].reward = "a".into();
+        rules[3].reward_name = "Boo".into();
+        rules[5].on = false;
+        rules[6].vk = 0; // no key yet, so it can't do anything
+        let now = Instant::now();
+        let see = |e: &Engine| menu(&e.cfg, &e.ctl, &Win::default(), now, now);
+        assert_eq!(names(&see(&e)), ["100 bits = r3", "500 bits = r2", "$5 = r1", "5 gift subs = r8", "Raid of 10+ = r5", "Reward: Boo = r4"]);
+
+        // running a rule starts its countdown
+        assert_eq!(see(&e)["rules"][1]["end"], 0);
+        e.event_in("me", Kind::Bits, 500.0, "", "x", &Win::default());
+        let there = Win { title: NOWHERE.into(), exe: String::new() };
+        assert!(matches!(e.ctl.queue.lock().unwrap().next(now + Duration::from_secs(1), &there), crate::press::Step::Press(_)));
+        assert_eq!(see(&e)["rules"][1]["end"], 11_000);
+
+        e.cfg.enabled = false;
+        assert!(names(&see(&e)).is_empty(), "off: nothing to offer");
+    }
+
+    #[test]
+    fn tabbing_out_keeps_the_game() {
+        let mut e = engine(&[(1, Kind::Bits, 10.0, 0)]);
+        let first = e.cfg.selected;
+        let second = e.cfg.add_game();
+        e.cfg.games[1].window = "other game".into();
+        e.cfg.selected = first;
+        let there = Win { title: "Other Game".into(), exe: String::new() };
+        let id = |e: &Engine, w: &Win| e.cfg.game_for(w, e.ctl.playing.load(SeqCst)).unwrap().id;
+        assert_eq!((id(&e, &Win::default()), id(&e, &there)), (first, second));
+        e.ctl.playing.store(second, SeqCst);
+        assert_eq!(id(&e, &Win::default()), second);
+        // unless the selected game takes any window
+        e.cfg.games[0].window.clear();
+        assert_eq!(id(&e, &Win::default()), first);
+        e.cfg.games[0].window = NOWHERE.into();
+        // picking a game in the panel wins over the one played before
+        let mut cfg = e.cfg.clone();
+        cfg.enabled = false;
+        cfg.selected = second;
+        e.set_cfg(cfg.clone());
+        cfg.selected = first;
+        e.set_cfg(cfg);
+        assert_eq!(id(&e, &Win::default()), first);
+    }
+
+    /// Changing a rule changes the menu on the page, without touching the alert's page.
+    #[test]
+    fn the_menu_updates_itself() {
+        use crate::alert::{tests::{ask, read_to, server}, AlertCfg};
+        let (alerts, port) = server();
+        alerts.set(AlertCfg { on: true, menu: true, port, ..AlertCfg::default() });
+        let mut e = engine(&[(1, Kind::Bits, 100.0, 0)]);
+        e.cfg.alert.menu = true;
+        let mut ctl = Ctl::default();
+        ctl.alerts = alerts;
+        let ctl = Arc::new(ctl);
+        let cfg = Arc::new(Mutex::new(e.cfg.clone()));
+        spawn_watch(ctl.clone(), cfg.clone());
+        let here = format!("127.0.0.1:{port}");
+        read_to(&mut ask(port, "/menu", &here), "</html>");
+        let mut page = ask(port, "/menu-events", &here);
+        read_to(&mut page, "100 bits");
+        cfg.lock().unwrap().games[0].rules[0].min = 250.0;
+        read_to(&mut page, "250 bits");
+        // one opened later gets the menu too, though nothing changed
+        read_to(&mut ask(port, "/menu-events", &here), "250 bits");
+        assert_eq!((ctl.alerts.pages(), ctl.alerts.menu_pages() >= 1), (0, true));
+        cfg.lock().unwrap().enabled = false;
+        read_to(&mut page, "\"rules\":[]");
     }
 }

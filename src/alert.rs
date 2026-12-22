@@ -1,16 +1,20 @@
-//! On-stream alerts: "Joey tipped $5 / Drop weapon" in OBS when a Chaos Keys rule presses its keys.
+//! What viewers see of Chaos Keys in OBS: an alert when a rule presses its keys ("Joey tipped $5 /
+//! Drop weapon"), and a menu of what they can set off (filled in by chaos.rs).
 //!
-//! OBS shows a web page (a Browser source) that Sniddl serves on this PC only. The page keeps a
-//! line open and Sniddl sends each alert down it.
+//! OBS shows them as web pages (Browser sources) that Sniddl serves on this PC only. A page keeps
+//! a line open and Sniddl sends each alert or new menu down it.
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const PAGE: &str = include_str!("alert.html");
+const ALERT: usize = 0;
+const MENU: usize = 1;
+/// Each page: where it is, where its line is, and the page itself
+const PAGES: [(&str, &str, &str); 2] = [("/alert", "/events", include_str!("alert.html")), ("/menu", "/menu-events", include_str!("menu.html"))];
 pub const STYLES: [(&str, &str); 3] = [("card", "Card"), ("bold", "Bold"), ("neon", "Neon")];
 pub const SOUNDS: [(&str, &str); 4] = [("chime", "Chime"), ("pop", "Pop"), ("boom", "Boom"), ("none", "No sound")];
 /// More pages than this at once is a mistake somewhere.
@@ -24,19 +28,29 @@ pub struct AlertCfg {
     pub sound: String,
     pub volume: f32,
     pub secs: f32,
-    /// Part of the link pasted into OBS, so it stays the same once it works.
+    /// The menu of rules, on or off, how it looks and what it's called
+    pub menu: bool,
+    pub menu_style: String,
+    pub menu_title: String,
+    /// Part of the links pasted into OBS, so it stays the same once it works.
     pub port: u16,
 }
 
 impl Default for AlertCfg {
     fn default() -> Self {
-        Self { on: false, style: "card".into(), sound: "chime".into(), volume: 0.5, secs: 5.0, port: 47331 }
+        Self { on: false, style: "card".into(), sound: "chime".into(), volume: 0.5, secs: 5.0, menu: false, menu_style: "card".into(), menu_title: "Mess with my game".into(), port: 47331 }
     }
 }
 
 impl AlertCfg {
     pub fn link(&self) -> String {
-        format!("http://127.0.0.1:{}/alert", self.port)
+        format!("http://127.0.0.1:{}{}", self.port, PAGES[ALERT].0)
+    }
+    pub fn menu_link(&self) -> String {
+        format!("http://127.0.0.1:{}{}", self.port, PAGES[MENU].0)
+    }
+    fn shows(&self, page: usize) -> bool {
+        if page == MENU { self.menu } else { self.on }
     }
 }
 
@@ -44,29 +58,58 @@ impl AlertCfg {
 pub struct Alerts {
     cfg: Mutex<AlertCfg>,
     /// The sending thread, once it runs
-    tx: Mutex<Option<Sender<String>>>,
-    pages: Mutex<Vec<TcpStream>>,
-    /// How many there are, readable without waiting for a send to finish
-    count: AtomicUsize,
+    tx: Mutex<Option<Sender<(usize, String)>>>,
+    /// Open lines, and which page each is for
+    pages: Mutex<Vec<(usize, TcpStream)>>,
+    /// How many there are of each, readable without waiting for a send to finish
+    count: [AtomicUsize; 2],
+    /// A menu page just opened and needs filling in
+    fresh_menu: AtomicBool,
     /// Another program uses the port
     blocked: Mutex<bool>,
 }
 
 impl Alerts {
     pub fn set(self: &Arc<Self>, cfg: AlertCfg) {
-        let on = cfg.on;
-        *self.cfg.lock().unwrap() = cfg;
-        if on {
+        *self.cfg.lock().unwrap() = cfg.clone();
+        if cfg.on || cfg.menu {
             self.start();
-        } else {
-            self.pages.lock().unwrap().clear();
-            self.count.store(0, SeqCst);
         }
+        let mut pages = self.pages.lock().unwrap();
+        pages.retain(|(which, _)| cfg.shows(*which));
+        self.recount(&pages);
     }
 
     /// How many pages (OBS, or a preview) are showing alerts.
     pub fn pages(&self) -> usize {
-        self.count.load(SeqCst)
+        self.count[ALERT].load(SeqCst)
+    }
+
+    /// How many pages are showing the menu.
+    pub fn menu_pages(&self) -> usize {
+        self.count[MENU].load(SeqCst)
+    }
+
+    fn recount(&self, pages: &[(usize, TcpStream)]) {
+        for (i, c) in self.count.iter().enumerate() {
+            c.store(pages.iter().filter(|p| p.0 == i).count(), SeqCst);
+        }
+    }
+
+    /// Whether a menu page opened since last asked.
+    pub fn take_fresh_menu(&self) -> bool {
+        self.fresh_menu.swap(false, SeqCst)
+    }
+
+    /// Puts a new menu on the pages showing one.
+    pub fn send_menu(&self, menu: &serde_json::Value) {
+        self.send(MENU, menu);
+    }
+
+    fn send(&self, page: usize, v: &serde_json::Value) {
+        if let Some(tx) = &*self.tx.lock().unwrap() {
+            let _ = tx.send((page, format!("data: {v}\n\n")));
+        }
     }
 
     pub fn blocked(&self) -> bool {
@@ -80,9 +123,7 @@ impl Alerts {
             return;
         }
         let v = serde_json::json!({ "big": big, "small": small, "style": c.style, "sound": c.sound, "volume": c.volume.clamp(0.0, 1.0), "secs": c.secs.clamp(1.0, 30.0) });
-        if let Some(tx) = &*self.tx.lock().unwrap() {
-            let _ = tx.send(format!("data: {v}\n\n"));
-        }
+        self.send(ALERT, &v);
     }
 
     fn start(self: &Arc<Self>) {
@@ -90,19 +131,19 @@ impl Alerts {
         if tx.is_some() {
             return;
         }
-        let (t, rx) = mpsc::channel::<String>();
+        let (t, rx) = mpsc::channel::<(usize, String)>();
         *tx = Some(t);
         drop(tx);
         let me = self.clone();
         let _ = std::thread::Builder::new().name("alert-send".into()).stack_size(128 * 1024).spawn(move || loop {
-            let text = match rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(t) => t,
-                Err(RecvTimeoutError::Timeout) => ":\n\n".into(), // finds pages that have gone
+            let (page, text) = match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok((page, t)) => (Some(page), t),
+                Err(RecvTimeoutError::Timeout) => (None, ":\n\n".into()), // finds pages that have gone
                 Err(RecvTimeoutError::Disconnected) => return,
             };
             let mut pages = me.pages.lock().unwrap();
-            pages.retain_mut(|s| s.write_all(text.as_bytes()).is_ok());
-            me.count.store(pages.len(), SeqCst);
+            pages.retain_mut(|(which, s)| page.is_some_and(|p| p != *which) || s.write_all(text.as_bytes()).is_ok());
+            me.recount(&pages);
         });
         let me = self.clone();
         let _ = std::thread::Builder::new().name("alert-page".into()).stack_size(128 * 1024).spawn(move || {
@@ -139,19 +180,23 @@ impl Alerts {
         // Nor put the page inside its own.
         let outside = head.contains("\nsec-fetch-site: cross-site");
         let here = !outside && (host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}"));
-        let on = self.cfg.lock().unwrap().on;
-        match path {
-            "/alert" if here && on => {
-                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PAGE}", PAGE.len());
+        let which = PAGES.iter().position(|p| path == p.0 || path == p.1).filter(|w| here && self.cfg.lock().unwrap().shows(*w));
+        match which {
+            Some(w) if path == PAGES[w].0 => {
+                let html = PAGES[w].2;
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len());
             }
-            "/events" if here && on => {
+            Some(w) => {
                 let mut pages = self.pages.lock().unwrap();
                 if pages.len() < MAX_PAGES && s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n:\n\n").is_ok() {
-                    pages.push(s);
-                    self.count.store(pages.len(), SeqCst);
+                    pages.push((w, s));
+                    self.recount(&pages);
+                    if w == MENU {
+                        self.fresh_menu.store(true, SeqCst);
+                    }
                 }
             }
-            _ => {
+            None => {
                 let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             }
         }
