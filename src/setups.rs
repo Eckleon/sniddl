@@ -184,6 +184,7 @@ fn rule(r: &Rule, id: u32) -> Option<Rule> {
         then: r.then,
         gap: within(r.gap, 0.0, 10.0),
         hold: within(r.hold, 0.0, 30.0),
+        again: r.again,
         cooldown: r.cooldown.min(3600),
     })
 }

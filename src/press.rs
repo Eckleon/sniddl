@@ -14,6 +14,8 @@ const GAP: Duration = Duration::from_millis(300);
 const MAX_BLOCKED: Duration = Duration::from_secs(5 * 60);
 /// How often a held key checks that it should still be held.
 const TICK: Duration = Duration::from_millis(15);
+/// How long a click or tap stays down.
+const CLICK: Duration = Duration::from_millis(50);
 
 // ---------- which window is in front ----------
 
@@ -118,6 +120,8 @@ pub struct Press {
     /// Some: one after another, with this wait in between. None: all together.
     pub gap: Option<Duration>,
     pub hold: Duration,
+    /// The last key is pressed again and again for `hold` instead of held.
+    pub again: bool,
     pub cooldown: Duration,
     pub guard: Guard,
     /// The keys and the game, for showing: "C + Left click", "Valorant"
@@ -294,7 +298,7 @@ pub fn spawn_presser(ctl: Arc<Ctl>) {
         match step {
             Step::Press(p) => {
                 let go = || ctl.stop.load(SeqCst) == turn && (p.guard.any() || p.guard.allows(&self::front()));
-                let ok = press(&p.keys, p.hold, p.gap, &go, &|| ctl.alerts.show(&p.alert.0, &p.alert.1));
+                let ok = press(&p.keys, p.hold, p.gap, p.again, &go, &|| ctl.alerts.show(&p.alert.0, &p.alert.1));
                 ctl.pressing.store(false, SeqCst);
                 if ok {
                     ctl.report(&p, "🎲", "");
@@ -370,6 +374,10 @@ fn send_key(vk: u16, up: bool) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC_EX,
     };
+    #[cfg(test)]
+    if tests::SENT.with_borrow_mut(|s| s.as_mut().map(|s| s.push((vk, up)))).is_some() {
+        return true;
+    }
     if MOUSE.iter().any(|(m, _)| *m == vk) {
         return send_button(vk, up);
     }
@@ -406,13 +414,27 @@ fn nap(d: Duration, go: &dyn Fn() -> bool) -> bool {
     }
 }
 
+/// Clicks a key again and again for this long, about as fast as a person does.
+fn click_on(vk: u16, time: Duration, go: &dyn Fn() -> bool) -> bool {
+    let end = Instant::now() + time;
+    let mut ok = true;
+    while ok && nap(CLICK * 2, go) && Instant::now() + CLICK <= end {
+        ok &= send_key(vk, false);
+        nap(CLICK, go);
+        ok &= send_key(vk, true);
+    }
+    ok
+}
+
 /// Presses keys and mouse buttons. With a gap, one after another, each held and let go before
 /// the next: E, wait, Left click. Without one, together: each goes down in order, they're held,
 /// then let go in reverse, the way a person presses C + Left click.
+/// With `again` the last key is clicked over and over for as long as it would be held.
 /// Stops as soon as `go` says no, and always lets go of what it pressed.
-fn press(keys: &[u16], hold: Duration, gap: Option<Duration>, go: &dyn Fn() -> bool, started: &dyn Fn()) -> bool {
-    let hold = hold.max(Duration::from_millis(50));
+fn press(keys: &[u16], hold: Duration, gap: Option<Duration>, again: bool, go: &dyn Fn() -> bool, started: &dyn Fn()) -> bool {
+    let hold = hold.max(CLICK);
     let mut ok = !keys.is_empty();
+    let last = keys.len().saturating_sub(1);
     if let Some(gap) = gap {
         for (i, vk) in keys.iter().enumerate() {
             if i > 0 && !nap(gap, go) {
@@ -422,8 +444,11 @@ fn press(keys: &[u16], hold: Duration, gap: Option<Duration>, go: &dyn Fn() -> b
             if i == 0 && ok {
                 started();
             }
-            let on = nap(hold, go);
+            let on = nap(if again { CLICK } else { hold }, go);
             ok &= send_key(*vk, true);
+            if again && i == last && on {
+                ok &= click_on(*vk, hold.saturating_sub(CLICK), go);
+            }
             if !on {
                 break;
             }
@@ -441,7 +466,16 @@ fn press(keys: &[u16], hold: Duration, gap: Option<Duration>, go: &dyn Fn() -> b
             break;
         }
     }
-    nap(hold, go);
+    if again && down == keys.len() && down > 0 {
+        down = last;
+        let on = nap(CLICK, go);
+        ok &= send_key(keys[last], true);
+        if on {
+            ok &= click_on(keys[last], hold.saturating_sub(CLICK), go);
+        }
+    } else {
+        nap(hold, go);
+    }
     for vk in keys[..down].iter().rev() {
         ok &= send_key(*vk, true);
     }
@@ -452,9 +486,57 @@ fn press(keys: &[u16], hold: Duration, gap: Option<Duration>, go: &dyn Fn() -> b
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// Set: keys this thread presses are written down here (key, let go) instead of sent.
+        pub static SENT: std::cell::RefCell<Option<Vec<(u16, bool)>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn keeps_clicking() {
+        let run = |keys: &[u16], gap, again, go: &dyn Fn() -> bool| {
+            SENT.set(Some(Vec::new()));
+            assert!(press(keys, ms(1000), gap, again, go, &|| {}));
+            SENT.take().unwrap()
+        };
+        let clicks = |s: &[(u16, bool)]| s.iter().filter(|x| **x == (1, false)).count();
+        // every press is let go before the next one, and nothing stays down
+        let clean = |s: &[(u16, bool)]| {
+            let mut held = Vec::new();
+            for (vk, up) in s {
+                assert_eq!(held.contains(vk), *up, "{s:?}");
+                if *up { held.retain(|k| k != vk) } else { held.push(*vk) }
+            }
+            assert!(held.is_empty(), "{s:?}");
+        };
+        let s = run(&[1], None, true, &ON);
+        clean(&s);
+        assert!((4..=7).contains(&clicks(&s)), "{s:?}");
+        // held as before without it
+        assert_eq!(run(&[1], None, false, &ON), [(1, false), (1, true)]);
+        // E, then clicks
+        let s = run(&[0x45, 1], Some(ms(50)), true, &ON);
+        clean(&s);
+        assert_eq!(s[..3], [(0x45, false), (0x45, true), (1, false)]);
+        assert!(clicks(&s) >= 4);
+        // C held while clicking
+        let s = run(&[0x43, 1], None, true, &ON);
+        clean(&s);
+        assert_eq!((s[0], *s.last().unwrap()), ((0x43, false), (0x43, true)));
+        assert!(clicks(&s) >= 4);
+        // paused, or the game left the front
+        for keys in [&[1][..], &[0x43, 1]] {
+            for gap in [None, Some(ms(50))] {
+                let end = Instant::now() + ms(300);
+                let s = run(keys, gap, true, &|| Instant::now() < end);
+                clean(&s);
+                assert!((1..=3).contains(&clicks(&s)), "{s:?}");
+            }
+        }
+    }
+
     fn job(rule: u32, cooldown: u64, guard: Guard, now: Instant) -> Press {
         Press {
-            rule: (1, rule), keys: vec![0x47], gap: None, hold: Duration::ZERO, cooldown: Duration::from_secs(cooldown), guard,
+            rule: (1, rule), keys: vec![0x47], gap: None, hold: Duration::ZERO, again: false, cooldown: Duration::from_secs(cooldown), guard,
             label: "G".into(), game: "Valorant".into(), due: now, report: Some(("me".into(), format!("r{rule}"))), alert: Default::default(), blocked: None,
         }
     }
@@ -537,7 +619,7 @@ mod tests {
     #[test]
     #[ignore]
     fn presses_together() {
-        let t = std::thread::spawn(|| press(&[0x87, 0x86], ms(400), None, &ON, &|| {}));
+        let t = std::thread::spawn(|| press(&[0x87, 0x86], ms(400), None, false, &ON, &|| {}));
         std::thread::sleep(ms(200));
         assert!(down(0x87) && down(0x86));
         assert!(t.join().unwrap());
@@ -547,7 +629,7 @@ mod tests {
     #[test]
     #[ignore]
     fn presses_one_after_another() {
-        let t = std::thread::spawn(|| press(&[0x86, 0x87], ms(300), Some(ms(300)), &ON, &|| {}));
+        let t = std::thread::spawn(|| press(&[0x86, 0x87], ms(300), Some(ms(300)), false, &ON, &|| {}));
         std::thread::sleep(ms(150));
         assert!(down(0x86) && !down(0x87));
         std::thread::sleep(ms(300));
@@ -556,6 +638,27 @@ mod tests {
         assert!(!down(0x86) && down(0x87));
         assert!(t.join().unwrap());
         assert!(!down(0x86) && !down(0x87));
+    }
+
+    /// Counts how often a key goes down while a rule keeps clicking it.
+    #[test]
+    #[ignore = "presses F23 and F24 for real"]
+    fn presses_again_and_again() {
+        for gap in [None, Some(ms(100))] {
+            let t = std::thread::spawn(move || press(&[0x86, 0x87], ms(1500), gap, true, &ON, &|| {}));
+            let (mut clicks, mut was, mut first_held) = (0, false, 0);
+            while !t.is_finished() {
+                let now = down(0x87);
+                clicks += (now && !was) as u32;
+                first_held += (now && down(0x86)) as u32;
+                was = now;
+                std::thread::sleep(ms(5));
+            }
+            assert!(t.join().unwrap());
+            assert!((7..=11).contains(&clicks), "{clicks} clicks");
+            assert_eq!(first_held > 0, gap.is_none(), "only held along when pressed together");
+            assert!(!down(0x86) && !down(0x87));
+        }
     }
 
     /// A 30-second hold is let go at once by a pause, and by closing Sniddl.

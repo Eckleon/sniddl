@@ -99,6 +99,9 @@ pub struct Rule {
     pub gap: f32,
     /// Seconds to hold the key down; 0 is a tap.
     pub hold: f32,
+    /// Press the last key again and again for that long instead of holding it: a pistol fires once
+    /// per click.
+    pub again: bool,
     /// Seconds before this rule can run again.
     pub cooldown: u32,
 }
@@ -156,7 +159,7 @@ impl Rule {
 
 impl Default for Rule {
     fn default() -> Self {
-        Self { id: 0, on: true, name: "Drop weapon".into(), kind: Kind::Bits, min: 100.0, reward: String::new(), reward_name: String::new(), vk: 0, key: String::new(), more: Vec::new(), then: false, gap: 1.0, hold: 0.0, cooldown: 5 }
+        Self { id: 0, on: true, name: "Drop weapon".into(), kind: Kind::Bits, min: 100.0, reward: String::new(), reward_name: String::new(), vk: 0, key: String::new(), more: Vec::new(), then: false, gap: 1.0, hold: 0.0, again: false, cooldown: 5 }
     }
 }
 
@@ -504,6 +507,7 @@ fn make_press(game: &Game, rule: &Rule, due: Instant) -> Press {
         keys: rule.keys(),
         gap: rule.then.then(|| secs(rule.gap, 10.0)),
         hold: secs(rule.hold, 30.0),
+        again: rule.again && rule.hold > 0.0,
         cooldown: Duration::from_secs(rule.cooldown as u64),
         guard: game.guard(),
         label: rule.label(),
